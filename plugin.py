@@ -17,6 +17,8 @@ Rule (defaults):
                 audio / subtitles / attachments copied untouched
   * post-proc : replace the original only if the new file is <= 90% of its size;
                 otherwise keep the original and remember it so it is not retried.
+  * hardlinks : files with more than one hardlink (e.g. still seeding in a torrent
+                client) are skipped at every stage, so seeded data is never rewritten.
 
 Also runs standalone as a dry-run report (nothing is changed):
   python3 plugin.py /library/tv
@@ -57,6 +59,7 @@ DEFAULTS: Dict[str, Any] = {
     "nvenc_preset": "p5",
     "hw_decode": True,
     "x265_preset": "medium",
+    "skip_hardlinked": True,
 }
 
 
@@ -86,6 +89,7 @@ class Config:
     nvenc_preset: str
     hw_decode: bool
     x265_preset: str
+    skip_hardlinked: bool
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> "Config":
@@ -105,6 +109,7 @@ class Config:
             nvenc_preset=str(get("nvenc_preset")),
             hw_decode=_bool(get("hw_decode")),
             x265_preset=str(get("x265_preset")),
+            skip_hardlinked=_bool(get("skip_hardlinked")),
         )
 
     def target_for(self, tier: Tier) -> int:
@@ -178,6 +183,7 @@ try:
                     "select_options": [{"value": f"p{i}", "label": f"p{i}"} for i in range(1, 8)],
                 },
                 "hw_decode": {"label": "Decode on the GPU too (NVDEC, falls back to CPU when unsupported)"},
+                "skip_hardlinked": {"label": "Skip files with more than one hardlink (e.g. still seeding in a torrent client)"},
                 "x265_preset": {
                     "label": "libx265 preset",
                     "input_type": "select",
@@ -306,6 +312,25 @@ def analyse(info: Optional[JsonDict]) -> Optional[VideoInfo]:
     )
 
 
+def link_count(path: str) -> int:
+    """Number of hardlinks to the file's data (1 = no other links)."""
+    try:
+        return os.stat(path).st_nlink
+    except OSError:
+        return 1
+
+
+def hardlink_reason(path: str, cfg: Config) -> Optional[str]:
+    """A reason to leave the file alone, if it shares its data with another link.
+
+    A hardlinked file is the same data a torrent client may be seeding: re-encoding
+    it could rewrite the seeded data, and frees no space until the other link goes."""
+    if not cfg.skip_hardlinked:
+        return None
+    links = link_count(path)
+    return f"file has {links} hardlinks (probably still seeding)" if links > 1 else None
+
+
 def decide(info: Optional[VideoInfo], cfg: Config) -> Decision:
     if info is None:
         return Decision(False, "not a video file or could not be probed")
@@ -373,6 +398,11 @@ def on_library_management_file_test(data: RunnerData, **kwargs: Any) -> RunnerDa
         size_now = os.path.getsize(path)
     except OSError:
         return data
+    linked = hardlink_reason(path, cfg)
+    if linked:
+        data["add_file_to_pending_tasks"] = False
+        issues.append({"id": "bitrate_shrink", "message": f"{linked}: '{path}'"})
+        return data
     if _load_rejected().get(path) == size_now:
         data["add_file_to_pending_tasks"] = False
         issues.append({"id": "bitrate_shrink",
@@ -400,13 +430,18 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
     cfg = load_config(data.get("library_id"))
     file_in: str = data["file_in"]
 
+    original_path: str = data.get("original_file_path") or file_in
+    linked = hardlink_reason(original_path, cfg)
+    if linked:  # it may have been linked again since the file test
+        log.append(f"bitrate_shrink: skipping, {linked}")
+        return data
+
     decision = decide(analyse(probe(file_in)), cfg)
     if not decision.process:
         log.append(f"bitrate_shrink: skipping, {decision.reason}")
         return data
 
-    original: str = data.get("original_file_path") or file_in
-    data["file_out"] = os.path.splitext(data["file_out"])[0] + output_extension(original)
+    data["file_out"] = os.path.splitext(data["file_out"])[0] + output_extension(original_path)
     data["exec_command"] = build_command(file_in, data["file_out"], cfg, decision.target_kbps)
     log.append(f"bitrate_shrink: {decision.reason}, encoding with {cfg.encoder} at {decision.target_kbps} kbps")
     return data
@@ -417,6 +452,14 @@ def on_postprocessor_file_movement(data: RunnerData, **kwargs: Any) -> RunnerDat
     source: Optional[str] = (data.get("source_data") or {}).get("abspath")
     new_file: Optional[str] = data.get("file_in")
     if not source or not new_file or not os.path.exists(source) or not os.path.exists(new_file):
+        return data
+
+    linked = hardlink_reason(source, cfg)
+    if linked:  # last line of defence: never write over data a torrent client shares
+        logger.warning("Keeping original '%s': %s", source, linked)
+        data["run_default_file_copy"] = False
+        data["copy_file"] = False
+        data["remove_source_file"] = False
         return data
 
     old_size = os.path.getsize(source)
@@ -441,10 +484,15 @@ class Candidate:
     info: VideoInfo
     target_kbps: int
     estimated_size: float
+    links: int
 
     @property
     def saving(self) -> float:
         return self.info.size - self.estimated_size
+
+    @property
+    def seeding(self) -> bool:
+        return self.links > 1
 
 
 def dry_run(root: str, csv_path: Optional[str] = None) -> List[Candidate]:
@@ -464,28 +512,31 @@ def dry_run(root: str, csv_path: Optional[str] = None) -> List[Candidate]:
             est = estimated_new_size(info, decision.target_kbps)
             if est > info.size * (1 - cfg.min_saving_percent / 100):
                 continue
-            c = Candidate(path, info, decision.target_kbps, est)
+            c = Candidate(path, info, decision.target_kbps, est, link_count(path))
             found.append(c)
             print(f"{info.size / 1e9:7.2f} GB -> ~{est / 1e9:5.2f} GB  "
                   f"video {info.video_bps / 1000:5.0f} -> {c.target_kbps:4d} kbps  "
-                  f"{info.codec:<5} {info.tier_label:>5}  {path}", flush=True)
+                  f"{info.codec:<5} {info.tier_label:>5}  {'SEEDING ' if c.seeding else ''}{path}", flush=True)
 
-    total_now = sum(c.info.size for c in found)
-    total_saved = sum(c.saving for c in found)
-    print(f"\nScanned {scanned} video files. {len(found)} would be re-encoded.")
-    print(f"Those files: {total_now / 1e9:.1f} GB now, roughly {(total_now - total_saved) / 1e9:.1f} GB after, "
-          f"saving about {total_saved / 1e9:.1f} GB.")
+    ready = [c for c in found if not c.seeding]
+    seeding = [c for c in found if c.seeding]
+    print(f"\nScanned {scanned} video files. {len(found)} are worth re-encoding.")
+    for label, group in (("Ready now", ready), ("Still hardlinked/seeding (skipped until unlinked)", seeding)):
+        size = sum(c.info.size for c in group)
+        saved = sum(c.saving for c in group)
+        print(f"  {label}: {len(group)} files, {size / 1e9:.1f} GB -> ~{(size - saved) / 1e9:.1f} GB, "
+              f"saving about {saved / 1e9:.1f} GB")
 
     if csv_path:
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["path", "size_gb", "est_new_gb", "saving_gb", "video_kbps", "target_kbps", "audio_kbps",
-                        "codec", "width", "height", "tier", "bitrate_source"])
+                        "codec", "width", "height", "tier", "bitrate_source", "hardlinks"])
             for c in sorted(found, key=lambda c: c.saving, reverse=True):
                 i = c.info
                 w.writerow([c.path, round(i.size / 1e9, 2), round(c.estimated_size / 1e9, 2), round(c.saving / 1e9, 2),
                             int(i.video_bps / 1000), c.target_kbps, int(i.audio_bps / 1000),
-                            i.codec, i.width, i.height, i.tier, i.bitrate_source])
+                            i.codec, i.width, i.height, i.tier, i.bitrate_source, c.links])
         print(f"Report written to {csv_path}")
     return found
 
