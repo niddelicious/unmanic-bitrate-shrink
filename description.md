@@ -13,6 +13,7 @@ Width counts as well as height, so cropped widescreen (e.g. 1920x800) uses the 1
 - **File test:** queues a file only when its *video* bitrate is above its tier's target plus the leeway (default 10%). The video bitrate comes from the stream's own bitrate or MKV statistics tag, or else total minus audio.
 - **Worker:** encodes the first video stream to HEVC (`hevc_nvenc` on the GPU by default, or `libx265`). Audio, subtitles and attachments are copied. MKV and MP4 keep their container; anything else becomes MKV.
 - **Post-processor:** the original is replaced only if the new file is at least 10% smaller. Otherwise the original stays, and the file is remembered so it is not queued again (until its size changes).
+- **Hardlinks:** files with more than one hardlink (for example still seeding in a torrent client) are skipped at every stage, so the seeded data is never rewritten. They are picked up once the torrent is removed. Turn this off in the settings only if you don't hardlink downloads.
 
 Enable it in all three stages of the library's plugin flow.
 
