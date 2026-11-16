@@ -18,6 +18,10 @@ Width counts as well as height, so cropped widescreen (e.g. 1920x800) uses the 1
 
 Files shorter than 60 seconds (samples, extras) are ignored. Every threshold is configurable in the plugin settings.
 
+### Hardlinks and seeding
+
+If Sonarr/Radarr hardlink downloads into the library, the library file and the torrent client's file are the same data. Re-encoding such a file could rewrite what the client is seeding, and frees no space until the torrent is removed anyway. So files with more than one hardlink are skipped at every stage (file test, worker and post-processor), and are picked up once the torrent is removed. The dry-run report lists them separately.
+
 ## Install
 
 1. Copy this folder (`plugin.py`, `info.json`, `description.md`) to `<unmanic config>/.unmanic/plugins/bitrate_shrink/`.
