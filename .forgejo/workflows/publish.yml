@@ -1,0 +1,79 @@
+# Builds an Unmanic plugin repository from this repo and publishes it to the
+# `repo` branch. Add this URL in Unmanic -> Plugins -> Add new -> Add repository:
+#   https://git.nidde.nu/Python/unmanic-bitrate-shrink/raw/branch/repo/repo.json
+name: Publish Unmanic repository
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - plugin.py
+      - info.json
+      - description.md
+      - config.json
+      - .forgejo/workflows/publish.yml
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build repository
+        env:
+          RAW_BASE: ${{ github.server_url }}/${{ github.repository }}/raw/branch/repo/
+        run: |
+          python3 - <<'EOF'
+          import json, os, shutil, zipfile
+
+          raw_base = os.environ["RAW_BASE"]
+          out = "_repo"
+          shutil.rmtree(out, ignore_errors=True)
+
+          with open("config.json", encoding="utf-8") as f:
+              repo_cfg = json.load(f)
+          with open("info.json", encoding="utf-8") as f:
+              info = json.load(f)
+
+          plugin_id, version = info["id"], info["version"]
+          plugin_dir = os.path.join(out, plugin_id)
+          os.makedirs(plugin_dir)
+
+          files = ["plugin.py", "info.json", "description.md"]
+          with zipfile.ZipFile(os.path.join(plugin_dir, f"{plugin_id}-{version}.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+              for name in files:
+                  z.write(name, name)
+          for name in ["info.json", "description.md"]:
+              shutil.copy(name, plugin_dir)
+
+          repo = {
+              "repo": {
+                  "id": repo_cfg["id"],
+                  "name": repo_cfg["name"],
+                  "icon": repo_cfg.get("icon", ""),
+                  "repo_data_directory": raw_base,
+                  "repo_data_url": raw_base + "repo.json",
+              },
+              "plugins": [info],
+          }
+          with open(os.path.join(out, "repo.json"), "w", encoding="utf-8") as f:
+              json.dump(repo, f, indent=4)
+          print(f"Built {plugin_id} {version}")
+          EOF
+
+      - name: Push to repo branch
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          cd _repo
+          git init -q -b repo
+          git config user.name "forgejo-actions"
+          git config user.email "actions@git.nidde.nu"
+          git add -A
+          git commit -q -m "Publish repository for ${SHA}"
+          host="${SERVER#https://}"
+          git push -f "https://x-access-token:${TOKEN}@${host}/${REPO}.git" repo
