@@ -1,6 +1,61 @@
-# Unmanic Bitrate Shrink
+# niddelicious Unmanic plugins
 
-An [Unmanic](https://docs.unmanic.app/) plugin that shrinks over-sized video. Anything whose **video** bitrate is above a per-resolution target gets re-encoded to HEVC at that target. The result replaces the original only if it saves real space.
+An [Unmanic](https://docs.unmanic.app/) plugin repository. It uses the layout of Unmanic's
+[plugin repository template](https://github.com/Unmanic/unmanic-plugins/tree/template): every plugin lives in
+`source/<plugin_id>/`, and CI builds them into the `repo` branch, which Unmanic reads.
+
+| Plugin | ID | What it does |
+| --- | --- | --- |
+| [Bitrate Shrink](#bitrate-shrink) | `bitrate_shrink` | Re-encodes over-sized video to HEVC, keeps the result only if it is smaller |
+
+## Using the repository
+
+In Unmanic, go to **Plugins → Add new → Add repository** and add:
+
+```
+https://git.nidde.nu/Python/unmanic-bitrate-shrink/raw/branch/repo/repo.json
+```
+
+Then install plugins from it like any other repository.
+
+## Layout
+
+```
+config.json                     repository id, name and icon
+source/<plugin_id>/info.json    plugin metadata; "id" must equal the directory name
+source/<plugin_id>/plugin.py    plugin code (plus any other modules it imports)
+source/<plugin_id>/description.md, changelog.md, icon.png   optional, shown in Unmanic
+source/<plugin_id>/.gitignore   required
+scripts/build_repo.py           validates source/ and builds the repository
+```
+
+`scripts/build_repo.py` writes `repo.json`, `repo.json.md5` and, per plugin, `<plugin_id>/<plugin_id>-<version>.zip`
+plus its metadata files. Plugins can't ship `requirements.txt`, `site-packages` or `settings.json` yet: use the standard
+library, as Bitrate Shrink does.
+
+## Adding a new plugin
+
+1. Branch from `main` (`feat/<plugin_id>`).
+2. Create `source/<plugin_id>/` (lowercase letters, digits and `_`) with `plugin.py`, `info.json`, `.gitignore` and
+   ideally `description.md`. Copy `source/bitrate_shrink/info.json` as a starting point and set `id`, `name`,
+   `description`, `tags`, `priorities` (one entry per runner the plugin implements) and `version` (`0.1.0`).
+3. Run the checks locally:
+   ```sh
+   python3 scripts/build_repo.py --check
+   python3 scripts/build_repo.py --out /tmp/unmanic-repo     # builds repo.json and the zip
+   (cd source/<plugin_id> && mypy --strict .)
+   ```
+4. Add it to the plugin table above and open a pull request into `main`.
+
+**Changing a plugin:** bump `version` in its `info.json` in the same pull request. CI fails if the files in
+`source/<plugin_id>/` differ from an already published zip of that version.
+
+## Plugins
+
+### Bitrate Shrink
+
+Shrinks over-sized video. Anything whose **video** bitrate is above a per-resolution target gets re-encoded to HEVC at
+that target. The result replaces the original only if it saves real space.
 
 | Tier | Frame size | Default target | Roughly |
 | --- | --- | --- | --- |
@@ -10,7 +65,7 @@ An [Unmanic](https://docs.unmanic.app/) plugin that shrinks over-sized video. An
 
 Width counts as well as height, so cropped widescreen (e.g. 1920x800) uses the 1080p tier.
 
-## How it decides
+#### How it decides
 
 1. **File test:** a file is queued only if its video bitrate is above its tier's target plus a leeway (default 10%), so nothing is re-encoded to save a few MB. The video bitrate is the stream's own bitrate or MKV `BPS` tag, or else total minus audio. Missing audio bitrates are estimated at 64 kbps per channel.
 2. **Worker:** the first video stream is encoded to HEVC with `hevc_nvenc` (NVIDIA GPU, default) or `libx265` (CPU). Audio, subtitles and attachments are copied untouched. MKV and MP4 keep their container; anything else becomes MKV.
@@ -18,19 +73,19 @@ Width counts as well as height, so cropped widescreen (e.g. 1920x800) uses the 1
 
 Files shorter than 60 seconds (samples, extras) are ignored. Every threshold is configurable in the plugin settings.
 
-### Hardlinks and seeding
+##### Hardlinks and seeding
 
 If Sonarr/Radarr hardlink downloads into the library, the library file and the torrent client's file are the same data. Re-encoding such a file could rewrite what the client is seeding, and frees no space until the torrent is removed anyway. So files with more than one hardlink are skipped at every stage (file test, worker and post-processor), and are picked up once the torrent is removed. The dry-run report lists them separately.
 
-## Install
+#### Install
 
-1. Copy this folder (`plugin.py`, `info.json`, `description.md`) to `<unmanic config>/.unmanic/plugins/bitrate_shrink/`.
-2. Restart the Unmanic container.
-3. In the library's plugin flow, enable **Bitrate Shrink** in all three stages: File Test, Worker and Post-processor. Disable other video transcode plugins on that library.
+1. Install **Bitrate Shrink** from this repository in Unmanic (see [Using the repository](#using-the-repository)), or copy
+   `source/bitrate_shrink/` to `<unmanic config>/.unmanic/plugins/bitrate_shrink/` and restart the Unmanic container.
+2. In the library's plugin flow, enable **Bitrate Shrink** in all three stages: File Test, Worker and Post-processor. Disable other video transcode plugins on that library.
 
 For GPU encoding, the container needs the NVIDIA GPU passed through, with `NVIDIA_DRIVER_CAPABILITIES` including `video`.
 
-## Dry-run report
+#### Dry-run report
 
 `plugin.py` also runs on its own and changes nothing. It lists every file it would re-encode and estimates the space saved:
 
@@ -38,10 +93,22 @@ For GPU encoding, the container needs the NVIDIA GPU passed through, with `NVIDI
 docker exec unmanic python3 /config/.unmanic/plugins/bitrate_shrink/plugin.py /library/tv --csv /config/bitrate_report.csv
 ```
 
-## Development
+#### Development
 
 Requires Python 3.8+. Fully type-annotated, and passes `mypy --strict`:
 
 ```sh
-mypy --strict plugin.py
+cd source/bitrate_shrink && mypy --strict .
 ```
+
+## Git workflow
+
+This repo has only `main`, no `production`: it publishes a plugin repository, it doesn't deploy a server.
+
+1. Branch from `main` as `feat/…`, `fix/…`, `chore/…` or `docs/…`, and open a pull request into `main`.
+2. CI (`.forgejo/workflows/ci.yml`) validates every plugin, runs `mypy --strict` and builds the repository on top of
+   what is published. Once it passes, squash-merge and delete the branch.
+3. A merge that touches `source/`, `config.json` or the build script runs `.forgejo/workflows/publish.yml`. It adds a
+   new commit to the `repo` branch (it never force-pushes), so Unmanic picks up the new versions.
+
+`repo` is generated by CI: never commit to it, merge it or delete it. Nobody pushes to `main` directly.

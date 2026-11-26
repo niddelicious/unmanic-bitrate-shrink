@@ -1,5 +1,6 @@
-# Builds an Unmanic plugin repository from this repo and publishes it to the
-# `repo` branch. Add this URL in Unmanic -> Plugins -> Add new -> Add repository:
+# Builds the Unmanic plugin repository from source/ and publishes it to the `repo`
+# branch as a new commit on top of what is there (never a force-push).
+# Add this URL in Unmanic -> Plugins -> Add new -> Add repository:
 #   https://git.nidde.nu/Python/unmanic-bitrate-shrink/raw/branch/repo/repo.json
 name: Publish Unmanic repository
 
@@ -7,12 +8,16 @@ on:
   push:
     branches: [main]
     paths:
-      - plugin.py
-      - info.json
-      - description.md
       - config.json
+      - source/**
+      - scripts/build_repo.py
       - .forgejo/workflows/publish.yml
   workflow_dispatch:
+
+# One publish at a time, so two pushes to main can't race on the repo branch.
+concurrency:
+  group: publish-repo
+  cancel-in-progress: false
 
 env:
   # Public address for the URLs written into repo.json. The runner itself reaches
@@ -26,49 +31,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build repository
-        env:
-          RAW_BASE: ${{ env.PUBLIC_URL }}/${{ github.repository }}/raw/branch/repo/
+      - name: Validate plugins
+        run: python3 scripts/build_repo.py --check
+
+      - name: Check out the repo branch
         run: |
-          python3 - <<'EOF'
-          import json, os, shutil, zipfile
+          if git fetch origin repo; then
+            git worktree add -B repo _repo FETCH_HEAD
+          else
+            # First publish: start the branch with no history.
+            git worktree add --detach _repo
+            git -C _repo switch --orphan repo
+          fi
 
-          raw_base = os.environ["RAW_BASE"]
-          out = "_repo"
-          shutil.rmtree(out, ignore_errors=True)
+      - name: Build repository
+        run: python3 scripts/build_repo.py --out _repo --base-url "${PUBLIC_URL}/${{ github.repository }}/raw/branch/repo/"
 
-          with open("config.json", encoding="utf-8") as f:
-              repo_cfg = json.load(f)
-          with open("info.json", encoding="utf-8") as f:
-              info = json.load(f)
-
-          plugin_id, version = info["id"], info["version"]
-          plugin_dir = os.path.join(out, plugin_id)
-          os.makedirs(plugin_dir)
-
-          files = ["plugin.py", "info.json", "description.md"]
-          with zipfile.ZipFile(os.path.join(plugin_dir, f"{plugin_id}-{version}.zip"), "w", zipfile.ZIP_DEFLATED) as z:
-              for name in files:
-                  z.write(name, name)
-          for name in ["info.json", "description.md"]:
-              shutil.copy(name, plugin_dir)
-
-          repo = {
-              "repo": {
-                  "id": repo_cfg["id"],
-                  "name": repo_cfg["name"],
-                  "icon": repo_cfg.get("icon", ""),
-                  "repo_data_directory": raw_base,
-                  "repo_data_url": raw_base + "repo.json",
-              },
-              "plugins": [info],
-          }
-          with open(os.path.join(out, "repo.json"), "w", encoding="utf-8") as f:
-              json.dump(repo, f, indent=4)
-          print(f"Built {plugin_id} {version}")
-          EOF
-
-      - name: Push to repo branch
+      - name: Commit and push to the repo branch
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SERVER: ${{ github.server_url }}
@@ -76,11 +55,14 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           cd _repo
-          git init -q -b repo
-          git config user.name "forgejo-actions"
-          git config user.email "actions@git.nidde.nu"
           git add -A
-          git commit -q -m "Publish repository for ${SHA}"
+          if git diff --cached --quiet; then
+            echo "Nothing changed in the published repository."
+            exit 0
+          fi
+          git -c user.name="forgejo-actions" -c user.email="actions@git.nidde.nu" \
+            commit -q -m "Publish repository for ${SHA}"
           scheme="${SERVER%%://*}"   # http or https, whatever the runner uses
           host="${SERVER#*://}"
-          git push -f "${scheme}://x-access-token:${TOKEN}@${host}/${REPO}.git" repo
+          # A plain push: it is rejected, never overwrites, if the branch moved meanwhile.
+          git push "${scheme}://x-access-token:${TOKEN}@${host}/${REPO}.git" HEAD:refs/heads/repo

@@ -1,6 +1,5 @@
 __pycache__/
 *.pyc
 .mypy_cache/
-rejected.json
-rejected.json.tmp
-*.csv
+/_repo/
+/_published/

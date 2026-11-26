@@ -1,0 +1,38 @@
+# Checks every pull request into main: plugin layout and info.json, mypy --strict,
+# and that the repository builds on top of what the `repo` branch already publishes
+# (so a changed plugin without a version bump fails here, not at publish time).
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate plugins (layout, info.json, config.json)
+        run: python3 scripts/build_repo.py --check
+
+      - name: Build the repository on top of the published repo branch
+        run: |
+          if git fetch --depth 1 origin repo; then
+            git worktree add --detach _published FETCH_HEAD
+          else
+            mkdir _published   # nothing published yet
+          fi
+          python3 scripts/build_repo.py --out _published
+          cat _published/repo.json
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # mypy --strict on every plugin and the build script (ci/Dockerfile)
+      - name: Type check
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./ci/Dockerfile
+          push: false
