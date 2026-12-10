@@ -16,6 +16,9 @@ jobs:
       - name: Validate plugins (layout, info.json, config.json)
         run: python3 scripts/build_repo.py --check
 
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+
       - name: Build the repository on top of the published repo branch
         run: |
           if git fetch --depth 1 origin repo; then

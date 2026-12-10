@@ -5,4 +5,5 @@ RUN pip install --no-cache-dir "mypy==2.4.1"
 WORKDIR /src
 COPY scripts ./scripts
 COPY source ./source
-RUN set -e; for p in source/*/; do echo "mypy --strict $p"; (cd "$p" && mypy --strict .); done; mypy --strict scripts
+COPY tests ./tests
+RUN set -e; for p in source/*/; do echo "mypy --strict $p"; (cd "$p" && mypy --strict .); done; mypy --strict scripts; MYPYPATH=source/bitrate_shrink mypy --strict tests

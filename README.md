@@ -61,15 +61,15 @@ that target. The result replaces the original only if it saves real space.
 | --- | --- | --- | --- |
 | 720p | up to 1280x720 | 1200 kbps | 0.6 GB/h |
 | 1080p | up to 1920x1080 | 2000 kbps | 1 GB/h |
-| 4K | anything larger | 6000 kbps | 3 GB/h |
+| 4K | anything larger | skipped by default (6000 kbps if enabled) | 3 GB/h |
 
 Width counts as well as height, so cropped widescreen (e.g. 1920x800) uses the 1080p tier.
 
 #### How it decides
 
-1. **File test:** a file is queued only if its video bitrate is above its tier's target plus a leeway (default 10%), so nothing is re-encoded to save a few MB. The video bitrate is the stream's own bitrate or MKV `BPS` tag, or else total minus audio. Missing audio bitrates are estimated at 64 kbps per channel.
+1. **File test:** a file is queued only if its video bitrate is above its tier's target plus a leeway (default 30%), so nothing is re-encoded to save a few MB. 4K files are skipped by default: re-encoding can drop HDR / Dolby Vision, and there are few of them. The video bitrate is the stream's own bitrate or MKV `BPS` tag, or else total minus audio. Missing audio bitrates are estimated at 64 kbps per channel.
 2. **Worker:** the first video stream is encoded to HEVC with `hevc_nvenc` (NVIDIA GPU, default) or `libx265` (CPU). Audio, subtitles and attachments are copied untouched. MKV and MP4 keep their container; anything else becomes MKV.
-3. **Post-processor:** the original is replaced only if the new file is at least 10% smaller. Otherwise the original stays, and the file is remembered (`rejected.json`) so it is not queued again unless its size changes.
+3. **Post-processor:** the original is replaced only if the new file is at least 20% smaller. Otherwise the original stays, and the file is remembered (`rejected.json`) so it is not queued again unless its size changes.
 
 Files shorter than 60 seconds (samples, extras) are ignored. Every threshold is configurable in the plugin settings.
 
@@ -99,6 +99,7 @@ Requires Python 3.8+. Fully type-annotated, and passes `mypy --strict`:
 
 ```sh
 cd source/bitrate_shrink && mypy --strict .
+python3 -m unittest discover -s tests -v    # from the repo root
 ```
 
 ## Git workflow

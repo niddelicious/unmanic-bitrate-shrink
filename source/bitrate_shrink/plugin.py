@@ -12,10 +12,11 @@ Targets (defaults), by frame size:
   * above 1080p    : 6000 kbps (4K)
 
 Rule (defaults):
-  * file test : video bitrate > tier target * 1.10
+  * file test : video bitrate > tier target * 1.30; 4K files are skipped
+                (re-encoding can drop HDR / Dolby Vision, and 4K files are few)
   * worker    : HEVC (hevc_nvenc on the GPU, or libx265 on the CPU) at the tier target,
                 audio / subtitles / attachments copied untouched
-  * post-proc : replace the original only if the new file is <= 90% of its size;
+  * post-proc : replace the original only if the new file is <= 80% of its size;
                 otherwise keep the original and remember it so it is not retried.
   * hardlinks : files with more than one hardlink (e.g. still seeding in a torrent
                 client) are skipped at every stage, so seeded data is never rewritten.
@@ -52,8 +53,9 @@ DEFAULTS: Dict[str, Any] = {
     "target_kbps_720": 1200,
     "target_kbps_1080": 2000,
     "target_kbps_4k": 6000,
-    "leeway_percent": 10,
-    "min_saving_percent": 10,
+    "leeway_percent": 30,
+    "min_saving_percent": 20,
+    "skip_4k": True,
     "min_duration_seconds": 60,
     "encoder": "hevc_nvenc",
     "nvenc_preset": "p5",
@@ -84,6 +86,7 @@ class Config:
     target_kbps_4k: int
     leeway_percent: float
     min_saving_percent: float
+    skip_4k: bool
     min_duration_seconds: float
     encoder: Encoder
     nvenc_preset: str
@@ -104,6 +107,7 @@ class Config:
             target_kbps_4k=int(_num(get("target_kbps_4k"))),
             leeway_percent=_num(get("leeway_percent")),
             min_saving_percent=_num(get("min_saving_percent")),
+            skip_4k=_bool(get("skip_4k")),
             min_duration_seconds=_num(get("min_duration_seconds")),
             encoder=encoder,
             nvenc_preset=str(get("nvenc_preset")),
@@ -168,6 +172,7 @@ try:
                 "target_kbps_4k": {"label": "Target video bitrate for anything above 1080p, e.g. 4K (kbps)"},
                 "leeway_percent": {"label": "Leeway above target before a file is processed (%)"},
                 "min_saving_percent": {"label": "Keep the new file only if it is at least this much smaller (%)"},
+                "skip_4k": {"label": "Skip anything above 1080p (4K): re-encoding can drop HDR / Dolby Vision"},
                 "min_duration_seconds": {"label": "Ignore files shorter than this (seconds), e.g. samples and extras"},
                 "encoder": {
                     "label": "Encoder",
@@ -338,6 +343,8 @@ def decide(info: Optional[VideoInfo], cfg: Config) -> Decision:
         return Decision(False, f"shorter than {cfg.min_duration_seconds:g}s")
     if info.video_bps <= 0:
         return Decision(False, "video bitrate unknown")
+    if info.tier == "4k" and cfg.skip_4k:
+        return Decision(False, f"{info.width}x{info.height} is 4K, and 4K is skipped")
     target = cfg.target_for(info.tier)
     threshold = target * 1000 * (1 + cfg.leeway_percent / 100)
     summary = f"video {info.video_bps / 1000:.0f} kbps"
