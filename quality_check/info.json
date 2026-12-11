@@ -1,0 +1,15 @@
+{
+    "author": "niddelicious",
+    "compatibility": [2],
+    "description": "Check a re-encode with sampled VMAF (8 x 10 s; pass at mean >= 93 and 5th percentile >= 85). On a fail, retry once at a higher bitrate, then keep the original. Per-series history, so trusted series are only spot-checked.",
+    "icon": "",
+    "id": "quality_check",
+    "name": "Quality Check (sampled VMAF)",
+    "platform": ["all"],
+    "priorities": {
+        "on_worker_process": 60,
+        "on_postprocessor_file_movement": 60
+    },
+    "tags": "video,ffmpeg,vmaf,quality,hevc",
+    "version": "0.1.0"
+}
