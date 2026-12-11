@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.mypy_cache/
+history.sqlite
+history.sqlite-journal
+ffmpeg-vmaf/

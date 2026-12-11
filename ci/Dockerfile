@@ -6,4 +6,4 @@ WORKDIR /src
 COPY scripts ./scripts
 COPY source ./source
 COPY tests ./tests
-RUN set -e; for p in source/*/; do echo "mypy --strict $p"; (cd "$p" && mypy --strict .); done; mypy --strict scripts; MYPYPATH=source/bitrate_shrink mypy --strict tests
+RUN set -e; for p in source/*/; do echo "mypy --strict $p"; (cd "$p" && mypy --strict .); done; mypy --strict scripts; MYPYPATH=source/bitrate_shrink:source mypy --strict tests

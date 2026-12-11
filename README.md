@@ -7,6 +7,7 @@ An [Unmanic](https://docs.unmanic.app/) plugin repository. It uses the layout of
 | Plugin | ID | What it does |
 | --- | --- | --- |
 | [Bitrate Shrink](#bitrate-shrink) | `bitrate_shrink` | Re-encodes over-sized video to HEVC, keeps the result only if it is smaller |
+| [Quality Check](#quality-check) | `quality_check` | Checks a re-encode with sampled VMAF; retries once at a higher bitrate, then keeps the original |
 
 ## Using the repository
 
@@ -100,6 +101,51 @@ Requires Python 3.8+. Fully type-annotated, and passes `mypy --strict`:
 ```sh
 cd source/bitrate_shrink && mypy --strict .
 python3 -m unittest discover -s tests -v    # from the repo root
+```
+
+### Quality Check
+
+Checks that a re-encoded file still looks like the original, with Netflix's **VMAF** metric (0-100; 93-95 is "can't
+tell the difference on a TV"). It runs **after** Bitrate Shrink in the Worker and Post-processor flows.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Samples | 8 x 10 s | spread over the middle 90% of the file; about a minute per 1080p episode on the CPU |
+| Pass | mean >= 93, 5th percentile >= 85 | pooled over every sampled frame; both tunable |
+| Retry | +25% bitrate, once | re-encoded from the original; skipped if it would save less than 20% |
+| Trust | 3 comfortable passes, then every 5th episode | "comfortable" = both scores 2 points above the limits |
+
+#### How it decides
+
+1. **Nothing re-encoded:** if no earlier plugin produced a new file, there is nothing to check.
+2. **History:** results are kept per series in SQLite (`history.sqlite` in the plugin's profile folder), keyed by show
+   (the folder above `Season NN`), source codec, resolution and source bitrate band. A new or untrusted series is always
+   measured. A trusted series is spot-checked. A series that needed a higher bitrate before is re-encoded at that bitrate
+   straight away, instead of measuring the cheap encode first.
+3. **Measure:** each sample is scored with `libvmaf` (model `vmaf_v0.6.1`), distorted scaled to the reference size.
+4. **Fail:** re-encode once from the original at +25% and measure again. If that fails too (or no sample could be
+   scored), the task's result becomes the original and the post-processor copies nothing over it. Bitrate Shrink then
+   sees no saving and remembers the file, so it is not queued again. The series keeps the higher bitrate, so its next
+   episode starts there.
+
+#### ffmpeg with libvmaf
+
+The ffmpeg in `josh5/unmanic:latest` is jellyfin-ffmpeg 7.1, which has `vmafmotion` but **not** `libvmaf`. The plugin
+looks for `libvmaf` in `ffmpeg`, `/usr/lib/btbn-ffmpeg/bin/ffmpeg` (newer Unmanic images ship one there) and its own
+earlier download. If none has it, it downloads the static GPL build from
+[BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) (about 65 MB) into its profile folder, once. You can set
+your own path or turn the download off; without a usable ffmpeg the check is skipped and logged, never blocking.
+
+#### Install
+
+1. Install **Quality Check** from this repository.
+2. In the library's plugin flow, enable it in **Worker** and **Post-processor**, ordered **after** Bitrate Shrink.
+3. Set its encoder settings to match Bitrate Shrink's (the retry uses them).
+
+Score two files by hand (changes nothing):
+
+```sh
+docker exec unmanic python3 /config/.unmanic/plugins/quality_check/plugin.py ORIGINAL.mkv ENCODED.mkv
 ```
 
 ## Git workflow
