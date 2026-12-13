@@ -4,3 +4,6 @@ __pycache__/
 rejected.json
 rejected.json.tmp
 *.csv
+bitrate_memory.json
+bitrate_memory.json.*.tmp
+ffmpeg-vmaf/

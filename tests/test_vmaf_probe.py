@@ -1,0 +1,253 @@
+"""Bitrate Shrink's VMAF probe: the ladder, the search, the per-show memory and the worker."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from typing import Any, Dict, List, Optional
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "source", "bitrate_shrink"))
+
+import plugin as bs  # noqa: E402
+
+EPISODE = "/library/tv/Show/Season 01/Show - S01E01.mkv"
+
+
+def config(**overrides: Any) -> bs.Config:
+    raw: Dict[str, Any] = dict(bs.DEFAULTS)
+    raw.update(overrides)
+    return bs.Config.from_mapping(raw)
+
+
+def video(video_kbps: float = 6000, width: int = 1920, height: int = 1080, duration: float = 2400.0) -> bs.VideoInfo:
+    return bs.VideoInfo(codec="h264", pix_fmt="yuv420p", width=width, height=height, duration=duration,
+                        size=video_kbps * 1000 * duration / 8, total_bps=video_kbps * 1000, audio_bps=0.0,
+                        video_bps=video_kbps * 1000, bitrate_source="test")
+
+
+def score(passed: bool) -> bs.Score:
+    return bs.Score(passed, 95.0 if passed else 88.0, 90.0 if passed else 70.0, 1440)
+
+
+class SettingsTest(unittest.TestCase):
+    def test_probe_on_by_default_with_spec_limits(self) -> None:
+        cfg = config()
+        self.assertTrue(cfg.vmaf_probe)
+        self.assertEqual((cfg.vmaf_min_mean, cfg.vmaf_min_p5), (93, 85))
+        self.assertEqual(cfg.probe_ladder, (50, 65, 80, 100, 125))
+
+    def test_ladder_setting_is_parsed_and_sorted(self) -> None:
+        self.assertEqual(bs.parse_ladder("100, 50;80,80"), (50, 80, 100))
+
+    def test_bad_ladder_falls_back(self) -> None:
+        self.assertEqual(bs.parse_ladder("abc"), (50, 65, 80, 100, 125))
+        self.assertEqual(bs.parse_ladder("0,-5,9000"), (50, 65, 80, 100, 125))
+
+
+class LadderTest(unittest.TestCase):
+    def test_percentages_of_the_target(self) -> None:
+        self.assertEqual(bs.ladder(config(), video(8000), 2000), [1000, 1300, 1600, 2000, 2500])
+
+    def test_rungs_that_save_too_little_are_dropped(self) -> None:
+        # source 2700 kbps, 20% saving -> at most 2160 kbps
+        self.assertEqual(bs.ladder(config(), video(2700), 2000), [1000, 1300, 1600, 2000])
+
+    def test_nothing_left_for_a_lean_source(self) -> None:
+        self.assertEqual(bs.ladder(config(), video(1000), 2000), [])
+
+
+class SearchTest(unittest.TestCase):
+    RUNGS = [1000, 1300, 1600, 2000, 2500]
+
+    def _search(self, threshold: int) -> tuple[Optional[int], List[int]]:
+        tried: List[int] = []
+
+        def passes(kbps: int) -> bool:
+            tried.append(kbps)
+            return kbps >= threshold
+
+        return bs.cheapest_passing(self.RUNGS, passes), tried
+
+    def test_finds_the_cheapest_pass(self) -> None:
+        for threshold, expected in ((900, 1000), (1300, 1300), (1601, 2000), (2500, 2500)):
+            best, tried = self._search(threshold)
+            self.assertEqual(best, expected)
+            self.assertLessEqual(len(tried), 3)  # binary search, not a walk up the ladder
+
+    def test_none_when_nothing_passes(self) -> None:
+        best, tried = self._search(9999)
+        self.assertIsNone(best)
+        self.assertNotIn(1000, tried)  # no point trying lower once higher failed
+
+    def test_empty_ladder(self) -> None:
+        self.assertIsNone(bs.cheapest_passing([], lambda k: True))
+
+
+class ScoringTest(unittest.TestCase):
+    def test_judge(self) -> None:
+        self.assertTrue(bs.judge([96.0] * 100, config()).passed)
+        self.assertFalse(bs.judge([92.0] * 100, config()).passed)
+        self.assertFalse(bs.judge([97.0] * 90 + [70.0] * 10, config()).passed)  # good mean, bad tail
+        self.assertFalse(bs.judge([], config()).passed)
+
+    def test_parse_vmaf_log(self) -> None:
+        log = json.dumps({"frames": [{"metrics": {"vmaf": 95.5}}, {"metrics": {"vmaf": 101}}, {"metrics": {}}]})
+        self.assertEqual(bs.parse_vmaf_log(log), [95.5, 100.0])
+        self.assertEqual(bs.parse_vmaf_log("garbage"), [])
+
+    def test_samples_spread_and_short_files(self) -> None:
+        starts = bs.sample_starts(2400, 6, 10)
+        self.assertEqual(len(starts), 6)
+        self.assertGreaterEqual(starts[0], 120)
+        self.assertLessEqual(starts[-1] + 10, 2280)
+        self.assertEqual(bs.sample_starts(5, 6, 10), [0.0])
+        self.assertEqual(bs.sample_starts(0, 6, 10), [])
+
+    def test_sample_encode_matches_full_encode(self) -> None:
+        cfg = config()
+        cmd = bs.sample_encode_command("/in.mkv", "/tmp/s.mkv", cfg, 1600, 300.0)
+        full = bs.build_command("/in.mkv", "/out.mkv", cfg, 1600)
+        for arg in bs.video_codec_args(cfg, 1600):
+            self.assertIn(arg, full)
+            self.assertIn(arg, cmd)
+        self.assertLess(cmd.index("-ss"), cmd.index("-i"))  # fast input seek
+        self.assertIn("-an", cmd)
+        self.assertNotIn("0:a?", cmd)
+        self.assertEqual(cmd[-1], "/tmp/s.mkv")
+
+    def test_vmaf_command_seeks_only_the_reference(self) -> None:
+        cmd = bs.vmaf_command("ffmpeg", "/orig.mkv", 300.0, 10.0, "/s.mkv", 1920, 1080, "/l.json", 2)
+        self.assertEqual([cmd[i + 1] for i, a in enumerate(cmd) if a == "-i"], ["/s.mkv", "/orig.mkv"])
+        self.assertEqual(cmd.count("-ss"), 1)
+        self.assertGreater(cmd.index("-ss"), cmd.index("/s.mkv"))
+
+
+class MemoryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.memory = bs.Memory(os.path.join(self.tmp.name, bs.MEMORY_FILE))
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_round_trip(self) -> None:
+        cfg = config()
+        self.assertIsNone(self.memory.get("k", cfg, 2000))
+        self.memory.put("k", 1300, cfg, 2000, score(True))
+        entry = self.memory.get("k", cfg, 2000)
+        assert entry is not None
+        self.assertEqual((entry.kbps, entry.episodes), (1300, 1))
+
+    def test_changed_limits_or_target_forget_the_choice(self) -> None:
+        self.memory.put("k", 1300, config(), 2000, score(True))
+        self.assertIsNone(self.memory.get("k", config(vmaf_min_mean=95), 2000))
+        self.assertIsNone(self.memory.get("k", config(), 2400))
+
+    def test_corrupt_file_is_empty_memory(self) -> None:
+        with open(self.memory.path, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        self.assertIsNone(self.memory.get("k", config(), 2000))
+        self.memory.put("k", 1600, config(), 2000, None)  # and it recovers
+        self.assertIsNotNone(self.memory.get("k", config(), 2000))
+
+    def test_key_separates_shows_sources_and_encoders(self) -> None:
+        cfg = config()
+        key = bs.memory_key(EPISODE, video(6000), cfg)
+        self.assertTrue(key.startswith("Show|h264|1080|"))
+        self.assertEqual(key, bs.memory_key("/library/tv/Show/Season 02/x.mkv", video(7000), cfg))
+        self.assertNotEqual(key, bs.memory_key("/library/tv/Other/Season 01/x.mkv", video(6000), cfg))
+        self.assertNotEqual(key, bs.memory_key(EPISODE, video(15000), cfg))
+        self.assertNotEqual(key, bs.memory_key(EPISODE, video(6000), config(encoder="libx265")))
+        self.assertNotEqual(key, bs.memory_key(EPISODE, video(6000, 1280, 720), cfg))
+
+
+class ChooseBitrateTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.probed: List[int] = []
+        self.threshold = 1300
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _score(self, ffmpeg: str, file_in: str, info: bs.VideoInfo, cfg: bs.Config, kbps: int,
+               work_dir: str, log: Optional[List[str]] = None) -> bs.Score:
+        self.probed.append(kbps)
+        return score(kbps >= self.threshold)
+
+    def _choose(self, cfg: Optional[bs.Config] = None, ffmpeg: Optional[str] = "ffmpeg",
+                info: Optional[bs.VideoInfo] = None) -> bs.Choice:
+        with mock.patch.object(bs, "find_ffmpeg", return_value=ffmpeg), \
+                mock.patch.object(bs, "score_bitrate", side_effect=self._score):
+            return bs.choose_bitrate(EPISODE, info or video(6000), cfg or config(), 2000, self.tmp.name,
+                                     base=self.tmp.name)
+
+    def test_probe_picks_the_cheapest_pass(self) -> None:
+        choice = self._choose()
+        self.assertEqual(choice.kbps, 1300)
+        self.assertIn(1300, self.probed)
+
+    def test_next_episode_reuses_it_without_probing(self) -> None:
+        self._choose()
+        self.probed.clear()
+        self.threshold = 99999  # would fail everything if probed again
+        self.assertEqual(self._choose().kbps, 1300)
+        self.assertEqual(self.probed, [])
+
+    def test_probe_off_uses_the_target(self) -> None:
+        self.assertEqual(self._choose(config(vmaf_probe=False)).kbps, 2000)
+        self.assertEqual(self.probed, [])
+
+    def test_no_libvmaf_uses_the_target_and_remembers_nothing(self) -> None:
+        self.assertEqual(self._choose(ffmpeg=None).kbps, 2000)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, bs.MEMORY_FILE)))
+
+    def test_nothing_passes_skips_and_is_remembered(self) -> None:
+        self.threshold = 99999
+        self.assertEqual(self._choose().kbps, 0)
+        self.probed.clear()
+        self.assertEqual(self._choose().kbps, 0)
+        self.assertEqual(self.probed, [])
+
+    def test_unscorable_samples_use_the_target_and_are_not_remembered(self) -> None:
+        with mock.patch.object(bs, "find_ffmpeg", return_value="ffmpeg"), \
+                mock.patch.object(bs, "score_bitrate", return_value=bs.Score(False, 0.0, 0.0, 0)):
+            choice = bs.choose_bitrate(EPISODE, video(6000), config(), 2000, self.tmp.name, base=self.tmp.name)
+        self.assertEqual(choice.kbps, 2000)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, bs.MEMORY_FILE)))
+
+    def test_lean_source_skips_probing(self) -> None:
+        self.assertEqual(self._choose(info=video(1200)).kbps, 2000)  # cap 960 kbps: below every rung
+        self.assertEqual(self.probed, [])
+
+
+class WorkerTest(unittest.TestCase):
+    PROBE: Dict[str, Any] = {
+        "format": {"duration": "2400", "bit_rate": "6000000", "size": str(6000 * 1000 * 2400 // 8)},
+        "streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080}],
+    }
+
+    def _run(self, choice: bs.Choice) -> Dict[str, Any]:
+        with tempfile.TemporaryDirectory() as d:
+            data: Dict[str, Any] = {"file_in": EPISODE, "original_file_path": EPISODE, "library_id": 1,
+                                    "file_out": os.path.join(d, "ep-WORKING-1-1.mkv")}
+            with mock.patch.object(bs, "probe", return_value=self.PROBE), \
+                    mock.patch.object(bs, "link_count", return_value=1), \
+                    mock.patch.object(bs, "choose_bitrate", return_value=choice):
+                return bs.on_worker_process(data)
+
+    def test_encodes_at_the_chosen_bitrate(self) -> None:
+        out = self._run(bs.Choice(1300, "VMAF probe picked 1300 kbps"))
+        self.assertIn("1300k", out["exec_command"])
+        self.assertNotIn("2000k", out["exec_command"])
+
+    def test_skips_when_nothing_passes(self) -> None:
+        out = self._run(bs.Choice(0, "no bitrate passed"))
+        self.assertEqual(out["exec_command"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

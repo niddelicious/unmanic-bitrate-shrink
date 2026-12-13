@@ -18,6 +18,12 @@ Rule (defaults):
                 audio / subtitles / attachments copied untouched
   * post-proc : replace the original only if the new file is <= 80% of its size;
                 otherwise keep the original and remember it so it is not retried.
+  * VMAF probe: before the full encode, a few 10 s samples are encoded at a ladder of
+                bitrates around the tier target (50-125%), scored with VMAF against the
+                original, and the cheapest bitrate that passes (mean >= 93, p5 >= 85) is
+                used. The choice is remembered per show and source (codec, resolution,
+                bitrate band) in bitrate_memory.json, so later episodes skip the probe.
+                Without an ffmpeg that has libvmaf, the tier target is used as before.
   * hardlinks : files with more than one hardlink (e.g. still seeding in a torrent
                 client) are skipped at every stage, so seeded data is never rewritten.
 
@@ -30,11 +36,18 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import math
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
 from dataclasses import dataclass
-from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 logger = logging.getLogger("Unmanic.Plugin.bitrate_shrink")
 
@@ -48,6 +61,11 @@ VIDEO_EXTENSIONS: frozenset[str] = frozenset(
 KEEP_CONTAINER: frozenset[str] = frozenset({".mkv", ".mp4", ".m4v"})  # others are written as .mkv
 COVER_CODECS: frozenset[str] = frozenset({"mjpeg", "png", "bmp", "gif", "webp"})
 AUDIO_BPS_PER_CHANNEL_GUESS: int = 64_000
+SEASON_DIR = re.compile(r"^(season[\s._-]*\d+|s\d{1,3}|specials?)$", re.IGNORECASE)
+BTBN_URL = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+# ffmpeg builds that may already have libvmaf, tried before the plugin's own download.
+KNOWN_FFMPEGS: Tuple[str, ...] = ("ffmpeg", "/usr/lib/btbn-ffmpeg/bin/ffmpeg")
+MEMORY_FILE = "bitrate_memory.json"
 
 DEFAULTS: Dict[str, Any] = {
     "target_kbps_720": 1200,
@@ -62,6 +80,16 @@ DEFAULTS: Dict[str, Any] = {
     "hw_decode": True,
     "x265_preset": "medium",
     "skip_hardlinked": True,
+    "vmaf_probe": True,
+    "vmaf_min_mean": 93,
+    "vmaf_min_p5": 85,
+    "probe_samples": 6,
+    "probe_seconds": 10,
+    "probe_ladder": "50,65,80,100,125",
+    "vmaf_threads": 0,
+    "vmaf_ffmpeg_path": "",
+    "download_ffmpeg": True,
+    "ffmpeg_download_url": BTBN_URL,
 }
 
 
@@ -79,6 +107,14 @@ def _bool(value: Any) -> bool:
     return str(value).strip().lower() in ("true", "1", "yes", "on")
 
 
+def parse_ladder(value: Any) -> Tuple[int, ...]:
+    """'50,65,80,100,125' -> (50, 65, 80, 100, 125): percentages of the tier target,
+    sorted, duplicates and nonsense dropped. Falls back to the default ladder."""
+    steps = sorted({int(_num(part)) for part in str(value).replace(";", ",").split(",")} - {0})
+    steps = [s for s in steps if 0 < s <= 400]
+    return tuple(steps) if steps else (50, 65, 80, 100, 125)
+
+
 @dataclass(frozen=True)
 class Config:
     target_kbps_720: int
@@ -93,6 +129,16 @@ class Config:
     hw_decode: bool
     x265_preset: str
     skip_hardlinked: bool
+    vmaf_probe: bool
+    vmaf_min_mean: float
+    vmaf_min_p5: float
+    probe_samples: int
+    probe_seconds: float
+    probe_ladder: Tuple[int, ...]
+    vmaf_threads: int
+    vmaf_ffmpeg_path: str
+    download_ffmpeg: bool
+    ffmpeg_download_url: str
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> "Config":
@@ -114,6 +160,16 @@ class Config:
             hw_decode=_bool(get("hw_decode")),
             x265_preset=str(get("x265_preset")),
             skip_hardlinked=_bool(get("skip_hardlinked")),
+            vmaf_probe=_bool(get("vmaf_probe")),
+            vmaf_min_mean=min(max(_num(get("vmaf_min_mean")), 0.0), 100.0),
+            vmaf_min_p5=min(max(_num(get("vmaf_min_p5")), 0.0), 100.0),
+            probe_samples=max(int(_num(get("probe_samples"))), 1),
+            probe_seconds=max(_num(get("probe_seconds")), 1.0),
+            probe_ladder=parse_ladder(get("probe_ladder")),
+            vmaf_threads=max(int(_num(get("vmaf_threads"))), 0),
+            vmaf_ffmpeg_path=str(raw.get("vmaf_ffmpeg_path") or "").strip(),
+            download_ffmpeg=_bool(get("download_ffmpeg")),
+            ffmpeg_download_url=str(get("ffmpeg_download_url")).strip(),
         )
 
     def target_for(self, tier: Tier) -> int:
@@ -195,6 +251,16 @@ try:
                     "select_options": [{"value": p, "label": p} for p in
                                        ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower"]],
                 },
+                "vmaf_probe": {"label": "Pick the bitrate per show with VMAF on a few samples before encoding (remembered per show)"},
+                "vmaf_min_mean": {"label": "VMAF probe: a bitrate passes if the mean VMAF is at least"},
+                "vmaf_min_p5": {"label": "VMAF probe: ... and the 5th percentile (worst 5% of frames) is at least"},
+                "probe_samples": {"label": "VMAF probe: samples per file"},
+                "probe_seconds": {"label": "VMAF probe: length of each sample (seconds)"},
+                "probe_ladder": {"label": "VMAF probe: bitrates to try, as % of the tier target (comma-separated)"},
+                "vmaf_threads": {"label": "VMAF probe: CPU threads (0 = all)"},
+                "vmaf_ffmpeg_path": {"label": "VMAF probe: ffmpeg with libvmaf (empty = find or download one)"},
+                "download_ffmpeg": {"label": "VMAF probe: download a static ffmpeg with libvmaf if none is found"},
+                "ffmpeg_download_url": {"label": "VMAF probe: download from (a .tar.xz with bin/ffmpeg inside)"},
             }
 
     HAVE_UNMANIC = True
@@ -212,7 +278,8 @@ def load_config(library_id: Optional[int] = None) -> Config:
 # --------------------------------------------------------------------------
 # "Already tried, not worth it" memory, so rejected files are not re-queued.
 # --------------------------------------------------------------------------
-def _state_file() -> str:
+def profile_dir() -> str:
+    """Folder for rejected.json, the bitrate memory and a downloaded ffmpeg."""
     base: Optional[str] = None
     if HAVE_UNMANIC:
         try:
@@ -221,7 +288,11 @@ def _state_file() -> str:
             base = None
     if not base:
         base = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(base, "rejected.json")
+    return str(base)
+
+
+def _state_file() -> str:
+    return os.path.join(profile_dir(), "rejected.json")
 
 
 def _load_rejected() -> Dict[str, int]:
@@ -365,30 +436,382 @@ def output_extension(path: str) -> str:
     return ext if ext in KEEP_CONTAINER else ".mkv"
 
 
-def build_command(file_in: str, file_out: str, cfg: Config, target_kbps: int) -> List[str]:
-    ext = os.path.splitext(file_out)[1].lower()
+def _decode_args(cfg: Config) -> List[str]:
+    return ["-hwaccel", "cuda"] if cfg.encoder == "hevc_nvenc" and cfg.hw_decode else []
+
+
+def video_codec_args(cfg: Config, target_kbps: int) -> List[str]:
+    """Encoder and rate control for the first video stream; shared by the full
+    encode and the VMAF probe samples, so the probe measures what gets encoded."""
     rate = ["-b:v:0", f"{target_kbps}k",
             "-maxrate:v:0", f"{int(target_kbps * 1.5)}k",
             "-bufsize:v:0", f"{target_kbps * 2}k"]
+    if cfg.encoder == "libx265":
+        return ["-c:v:0", "libx265", "-preset", cfg.x265_preset, *rate, "-x265-params", "log-level=error"]
+    return ["-c:v:0", "hevc_nvenc", "-preset", cfg.nvenc_preset, "-tune", "hq",
+            "-rc", "vbr", "-spatial_aq", "1", *rate]
 
+
+def build_command(file_in: str, file_out: str, cfg: Config, target_kbps: int) -> List[str]:
+    ext = os.path.splitext(file_out)[1].lower()
     cmd: List[str] = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "info", "-stats", "-y"]
-    if cfg.encoder == "hevc_nvenc" and cfg.hw_decode:
-        cmd += ["-hwaccel", "cuda"]
+    cmd += _decode_args(cfg)
     cmd += ["-i", file_in, "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"]
     if ext == ".mkv":
         cmd += ["-map", "0:t?"]
     cmd += ["-c", "copy"]
-
-    if cfg.encoder == "libx265":
-        cmd += ["-c:v:0", "libx265", "-preset", cfg.x265_preset, *rate, "-x265-params", "log-level=error"]
-    else:
-        cmd += ["-c:v:0", "hevc_nvenc", "-preset", cfg.nvenc_preset, "-tune", "hq",
-                "-rc", "vbr", "-spatial_aq", "1", *rate]
+    cmd += video_codec_args(cfg, target_kbps)
 
     if ext in (".mp4", ".m4v"):
         cmd += ["-tag:v:0", "hvc1", "-movflags", "+faststart"]
     cmd += ["-max_muxing_queue_size", "4096", file_out]
     return cmd
+
+
+# --------------------------------------------------------------------------
+# VMAF probe: pick the cheapest bitrate that still looks like the original
+# --------------------------------------------------------------------------
+def sample_starts(duration: float, count: int, length: float) -> List[float]:
+    """Start times of `count` samples of `length` seconds, spread evenly over the
+    middle 90% of the file (intros and credits are not typical content). Fewer
+    when the file is too short; one from the start if shorter than a sample."""
+    if duration <= 0 or count <= 0:
+        return []
+    if duration <= length:
+        return [0.0]
+    lead = duration * 0.05
+    span = duration * 0.90
+    count = max(min(count, int(span // length)), 1)
+    slot = span / count
+    starts = [lead + slot * i + max(slot - length, 0.0) / 2 for i in range(count)]
+    return [round(min(s, duration - length), 3) for s in starts]
+
+
+def percentile(values: Sequence[float], pct: float) -> float:
+    """Linear-interpolated percentile (like numpy's default) of a non-empty list."""
+    if not values:
+        raise ValueError("percentile of an empty list")
+    ordered = sorted(values)
+    rank = (len(ordered) - 1) * min(max(pct, 0.0), 100.0) / 100
+    low, high = math.floor(rank), math.ceil(rank)
+    return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
+
+
+@dataclass(frozen=True)
+class Score:
+    passed: bool
+    mean: float
+    p5: float
+    frames: int
+
+
+def judge(scores: Sequence[float], cfg: Config) -> Score:
+    """Pass/fail for pooled per-frame VMAF scores. Nothing measured is a fail."""
+    if not scores:
+        return Score(False, 0.0, 0.0, 0)
+    mean = sum(scores) / len(scores)
+    p5 = percentile(scores, 5)
+    return Score(mean >= cfg.vmaf_min_mean and p5 >= cfg.vmaf_min_p5, mean, p5, len(scores))
+
+
+def parse_vmaf_log(text: str) -> List[float]:
+    """Per-frame VMAF scores from a libvmaf JSON log."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return []
+    frames = data.get("frames") if isinstance(data, dict) else None
+    scores: List[float] = []
+    for frame in frames if isinstance(frames, list) else []:
+        metrics = frame.get("metrics") if isinstance(frame, dict) else None
+        if isinstance(metrics, dict) and "vmaf" in metrics:
+            scores.append(min(max(_num(metrics["vmaf"]), 0.0), 100.0))
+    return scores
+
+
+def ladder(cfg: Config, info: VideoInfo, target_kbps: int) -> List[int]:
+    """Bitrates to try, ascending: the ladder's percentages of the tier target,
+    keeping only those that still save `min_saving_percent` on the video stream."""
+    cap = info.video_bps / 1000 * (1 - cfg.min_saving_percent / 100)
+    rungs = sorted({int(round(target_kbps * pct / 100)) for pct in cfg.probe_ladder})
+    return [k for k in rungs if 0 < k <= cap]
+
+
+def cheapest_passing(rungs: Sequence[int], passes: Callable[[int], bool]) -> Optional[int]:
+    """Binary search for the lowest bitrate that passes, assuming a higher bitrate
+    never looks worse. Probes about log2(len + 1) rungs. None if none passes."""
+    lo, hi = 0, len(rungs) - 1
+    best: Optional[int] = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if passes(rungs[mid]):
+            best = rungs[mid]
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    return best
+
+
+def _filter_path(path: str) -> str:
+    """Escape a path for use as an option value inside an ffmpeg filter graph."""
+    return path.replace("\\", "/").replace(":", "\\\\:").replace("'", "\\\\'")
+
+
+def sample_encode_command(file_in: str, sample_out: str, cfg: Config, kbps: int, start: float) -> List[str]:
+    """Encode one sample of the first video stream, as the full encode would."""
+    return ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y", *_decode_args(cfg),
+            "-ss", f"{start:.3f}", "-t", f"{cfg.probe_seconds:.3f}", "-i", file_in,
+            "-map", "0:v:0", "-an", "-sn", "-dn", *video_codec_args(cfg, kbps), sample_out]
+
+
+def vmaf_command(ffmpeg: str, reference: str, start: float, length: float, distorted: str,
+                 width: int, height: int, log_path: str, threads: int) -> List[str]:
+    """Score an encoded sample (starting at 0) against the same stretch of the original."""
+    n_threads = threads or (os.cpu_count() or 4)
+    # Frames are paired by index, not timestamp: containers round timestamps
+    # differently (MKV to 1 ms), and pairing by time then shifts one input by a
+    # frame now and then, which wrecks the score on noisy or moving content.
+    graph = (f"[0:v:0]settb=1,setpts=N,scale={width}:{height}:flags=bicubic,format=yuv420p[dis];"
+             f"[1:v:0]settb=1,setpts=N,format=yuv420p[ref];"
+             f"[dis][ref]libvmaf=model=version=vmaf_v0.6.1:n_threads={n_threads}:shortest=1"
+             f":log_fmt=json:log_path={_filter_path(log_path)}")
+    return [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
+            "-i", distorted, "-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", reference,
+            "-lavfi", graph, "-an", "-sn", "-dn", "-f", "null", "-"]
+
+
+def _run(cmd: List[str], timeout: float) -> Tuple[bool, str]:
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    return res.returncode == 0, res.stderr.decode("utf-8", "replace").strip()[-400:]
+
+
+def score_bitrate(ffmpeg: str, file_in: str, info: VideoInfo, cfg: Config, kbps: int, work_dir: str,
+                  log: Optional[List[str]] = None) -> Score:
+    """Encode every sample at `kbps`, score it against the original, and judge the
+    pooled frames. A sample that fails to encode or score is left out."""
+    scores: List[float] = []
+    for i, start in enumerate(sample_starts(info.duration, cfg.probe_samples, cfg.probe_seconds)):
+        sample = os.path.join(work_dir, f"probe-{kbps}-{i}.mkv")
+        log_path = os.path.join(work_dir, f"probe-{kbps}-{i}.json")
+        ok, err = _run(sample_encode_command(file_in, sample, cfg, kbps, start), 900)
+        if ok:
+            ok, err = _run(vmaf_command(ffmpeg, file_in, start, cfg.probe_seconds, sample, info.width,
+                                        info.height, log_path, cfg.vmaf_threads), 1800)
+        if not ok:
+            _log(log, f"sample {i + 1} at {kbps} kbps failed: {err}")
+            continue
+        try:
+            with open(log_path, "r", encoding="utf-8") as f:
+                scores.extend(parse_vmaf_log(f.read()))
+        except OSError:
+            pass
+        for path in (sample, log_path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    score = judge(scores, cfg)
+    _log(log, f"{kbps} kbps: VMAF mean {score.mean:.2f}, p5 {score.p5:.2f} over {score.frames} frames "
+              f"-> {'pass' if score.passed else 'fail'}")
+    return score
+
+
+def _log(log: Optional[List[str]], message: str) -> None:
+    logger.info(message)
+    if log is not None:
+        log.append(f"bitrate_shrink: {message}\n")
+
+
+# ---- ffmpeg with libvmaf ---------------------------------------------------
+_ffmpeg_cache: Dict[str, bool] = {}
+
+
+def has_libvmaf(ffmpeg: str) -> bool:
+    if ffmpeg not in _ffmpeg_cache:
+        ok = False
+        try:
+            res = subprocess.run([ffmpeg, "-hide_banner", "-filters"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, timeout=30)
+            ok = res.returncode == 0 and re.search(rb"^\s*\S+\s+libvmaf\s", res.stdout, re.MULTILINE) is not None
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+        _ffmpeg_cache[ffmpeg] = ok
+    return _ffmpeg_cache[ffmpeg]
+
+
+def download_ffmpeg(url: str, dest: str) -> None:
+    """Fetch a static ffmpeg build (.tar.xz) and extract only its bin/ffmpeg to `dest`."""
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(dest)) as tmp:
+        archive = os.path.join(tmp, "ffmpeg.tar.xz")
+        with urllib.request.urlopen(url, timeout=120) as resp, open(archive, "wb") as out:
+            shutil.copyfileobj(resp, out)
+        with tarfile.open(archive, "r:xz") as tar:
+            member = next((m for m in tar.getmembers() if m.isfile() and m.name.endswith("/bin/ffmpeg")), None)
+            source = tar.extractfile(member) if member is not None else None
+            if source is None:
+                raise RuntimeError("no bin/ffmpeg in the archive")
+            partial = dest + ".part"
+            with source, open(partial, "wb") as out:
+                shutil.copyfileobj(source, out)
+        os.chmod(partial, 0o755)
+        os.replace(partial, dest)
+
+
+def ffmpeg_candidates(base: str) -> List[str]:
+    """Known ffmpegs, then this plugin's download, then Quality Check's (a sibling
+    profile folder), so the 65 MB build is fetched only once."""
+    return [*KNOWN_FFMPEGS,
+            os.path.join(base, "ffmpeg-vmaf", "ffmpeg"),
+            os.path.join(os.path.dirname(base.rstrip(os.sep)), "quality_check", "ffmpeg-vmaf", "ffmpeg")]
+
+
+def find_ffmpeg(cfg: Config, base: str, log: Optional[List[str]] = None) -> Optional[str]:
+    """An ffmpeg with the libvmaf filter, or None. Downloads one if allowed."""
+    if cfg.vmaf_ffmpeg_path:
+        return cfg.vmaf_ffmpeg_path if has_libvmaf(cfg.vmaf_ffmpeg_path) else None
+    for candidate in ffmpeg_candidates(base):
+        if (os.path.sep not in candidate or os.path.exists(candidate)) and has_libvmaf(candidate):
+            return candidate
+    if not cfg.download_ffmpeg or not cfg.ffmpeg_download_url:
+        return None
+    local = os.path.join(base, "ffmpeg-vmaf", "ffmpeg")
+    _log(log, f"no ffmpeg with libvmaf found, downloading {cfg.ffmpeg_download_url}")
+    try:
+        download_ffmpeg(cfg.ffmpeg_download_url, local)
+    except Exception as e:  # network, disk, archive layout
+        _log(log, f"download failed: {e}")
+        return None
+    _ffmpeg_cache.pop(local, None)
+    return local if has_libvmaf(local) else None
+
+
+# ---- per-show memory (JSON) ------------------------------------------------
+def series_name(path: str) -> str:
+    """Show name from a Sonarr-style path ('<Show>/Season 01/<episode>' gives
+    '<Show>'); anything else, such as a movie folder, is named after its folder."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if SEASON_DIR.match(os.path.basename(parent)):
+        parent = os.path.dirname(parent)
+    return os.path.basename(parent) or parent
+
+
+def bitrate_band(video_bps: float) -> str:
+    """Rough source bitrate band, so a show's 4 Mbps WEB-DLs and 15 Mbps remuxes
+    don't share a setting."""
+    kbps = video_bps / 1000
+    for limit in (3000, 6000, 10000, 20000):
+        if kbps < limit:
+            return f"<{limit // 1000}M"
+    return ">=20M"
+
+
+def memory_key(path: str, info: VideoInfo, cfg: Config) -> str:
+    return f"{series_name(path)}|{info.codec}|{info.tier}|{bitrate_band(info.video_bps)}|{cfg.encoder}"
+
+
+@dataclass(frozen=True)
+class Remembered:
+    kbps: int        # 0 = no bitrate on the ladder passed: leave this source alone
+    min_mean: float  # the limits it was chosen with; other limits mean probe again
+    min_p5: float
+    target_kbps: int  # the tier target at the time; a changed target means probe again
+    episodes: int
+
+
+class Memory:
+    """Chosen bitrate per show and source, in a small JSON file. Written atomically;
+    a lost update between two workers only costs one extra probe."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def _load(self) -> Dict[str, JsonDict]:
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        return {str(k): v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+
+    def get(self, key: str, cfg: Config, target_kbps: int) -> Optional[Remembered]:
+        """The remembered choice, if it was made with the current limits and target."""
+        raw = self._load().get(key)
+        if raw is None:
+            return None
+        try:
+            entry = Remembered(int(raw["kbps"]), float(raw["min_mean"]), float(raw["min_p5"]),
+                               int(raw["target_kbps"]), int(raw.get("episodes", 0)))
+        except (KeyError, TypeError, ValueError):
+            return None
+        if (entry.min_mean, entry.min_p5, entry.target_kbps) != (cfg.vmaf_min_mean, cfg.vmaf_min_p5, target_kbps):
+            return None
+        return entry
+
+    def put(self, key: str, kbps: int, cfg: Config, target_kbps: int, score: Optional[Score]) -> None:
+        data = self._load()
+        old = data.get(key) or {}
+        data[key] = {"kbps": kbps, "min_mean": cfg.vmaf_min_mean, "min_p5": cfg.vmaf_min_p5,
+                     "target_kbps": target_kbps, "episodes": int(_num(old.get("episodes"))) + 1,
+                     "vmaf_mean": round(score.mean, 2) if score else old.get("vmaf_mean"),
+                     "vmaf_p5": round(score.p5, 2) if score else old.get("vmaf_p5"),
+                     "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        tmp = f"{self.path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+        os.replace(tmp, self.path)
+
+
+@dataclass(frozen=True)
+class Choice:
+    kbps: int     # 0 = skip the file: no bitrate on the ladder passed
+    reason: str
+
+
+def choose_bitrate(path: str, info: VideoInfo, cfg: Config, target_kbps: int, work_dir: str,
+                   log: Optional[List[str]] = None, base: Optional[str] = None,
+                   source_file: Optional[str] = None) -> Choice:
+    """The bitrate to encode at: remembered for this show and source, else probed
+    with VMAF, else (probe off or no libvmaf) the tier target. `path` is the
+    library path (it names the show); `source_file` the file to sample, if different."""
+    if not cfg.vmaf_probe:
+        return Choice(target_kbps, "VMAF probe off, tier target")
+    base = base or profile_dir()
+    memory = Memory(os.path.join(base, MEMORY_FILE))
+    key = memory_key(path, info, cfg)
+    known = memory.get(key, cfg, target_kbps)
+    if known is not None:
+        memory.put(key, known.kbps, cfg, target_kbps, None)
+        if known.kbps:
+            return Choice(known.kbps, f"remembered for '{key}'")
+        return Choice(0, f"remembered for '{key}': no bitrate on the ladder passed VMAF")
+
+    rungs = ladder(cfg, info, target_kbps)
+    if not rungs:
+        return Choice(target_kbps, "no ladder bitrate saves enough, tier target")
+    ffmpeg = find_ffmpeg(cfg, base, log)
+    if ffmpeg is None:
+        return Choice(target_kbps, "no ffmpeg with libvmaf, tier target")
+
+    _log(log, f"probing {', '.join(str(k) for k in rungs)} kbps for '{key}'")
+    results: Dict[int, Score] = {}
+
+    def passes(kbps: int) -> bool:
+        results[kbps] = score_bitrate(ffmpeg, source_file or path, info, cfg, kbps, work_dir, log)
+        return results[kbps].passed
+
+    best = cheapest_passing(rungs, passes)
+    if all(s.frames == 0 for s in results.values()):
+        # Nothing could be scored (e.g. the GPU encoder failed): don't remember that.
+        return Choice(target_kbps, "VMAF probe could not score any sample, tier target")
+    memory.put(key, best or 0, cfg, target_kbps, results.get(best) if best else None)
+    if best is None:
+        return Choice(0, f"no bitrate up to {rungs[-1]} kbps passed VMAF")
+    return Choice(best, f"VMAF probe picked {best} kbps")
 
 
 # --------------------------------------------------------------------------
@@ -443,14 +866,22 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
         log.append(f"bitrate_shrink: skipping, {linked}")
         return data
 
-    decision = decide(analyse(probe(file_in)), cfg)
-    if not decision.process:
+    info = analyse(probe(file_in))
+    decision = decide(info, cfg)
+    if info is None or not decision.process:
         log.append(f"bitrate_shrink: skipping, {decision.reason}")
         return data
 
+    work_dir = os.path.dirname(os.path.abspath(data["file_out"]))
+    choice = choose_bitrate(original_path, info, cfg, decision.target_kbps, work_dir, log, source_file=file_in)
+    if not choice.kbps:
+        log.append(f"bitrate_shrink: skipping, {choice.reason}\n")
+        return data
+
     data["file_out"] = os.path.splitext(data["file_out"])[0] + output_extension(original_path)
-    data["exec_command"] = build_command(file_in, data["file_out"], cfg, decision.target_kbps)
-    log.append(f"bitrate_shrink: {decision.reason}, encoding with {cfg.encoder} at {decision.target_kbps} kbps")
+    data["exec_command"] = build_command(file_in, data["file_out"], cfg, choice.kbps)
+    log.append(f"bitrate_shrink: {decision.reason}; {choice.reason}; "
+               f"encoding with {cfg.encoder} at {choice.kbps} kbps\n")
     return data
 
 

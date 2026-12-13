@@ -40,6 +40,7 @@ import tarfile
 import tempfile
 import time
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, Iterator, List, Literal, Mapping, Optional, Sequence, Tuple
 
@@ -372,9 +373,12 @@ def vmaf_command(ffmpeg: str, reference: str, distorted: str, start: float, leng
     """ffmpeg command scoring one sample. Both inputs are seeked to the same time,
     timestamps reset, and the distorted video scaled to the reference size."""
     n_threads = threads or (os.cpu_count() or 4)
-    graph = (f"[0:v:0]setpts=PTS-STARTPTS,scale={width}:{height}:flags=bicubic,format=yuv420p[dis];"
-             f"[1:v:0]setpts=PTS-STARTPTS,format=yuv420p[ref];"
-             f"[dis][ref]libvmaf=model=version=vmaf_v0.6.1:n_threads={n_threads}"
+    # Frames are paired by index, not timestamp: containers round timestamps
+    # differently (MKV to 1 ms), and pairing by time then shifts one input by a
+    # frame now and then, which wrecks the score on noisy or moving content.
+    graph = (f"[0:v:0]settb=1,setpts=N,scale={width}:{height}:flags=bicubic,format=yuv420p[dis];"
+             f"[1:v:0]settb=1,setpts=N,format=yuv420p[ref];"
+             f"[dis][ref]libvmaf=model=version=vmaf_v0.6.1:n_threads={n_threads}:shortest=1"
              f":log_fmt=json:log_path={_filter_path(log_path)}")
     seek = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}"]
     return [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
@@ -587,11 +591,19 @@ class History:
                 CREATE INDEX IF NOT EXISTS checks_by_series ON checks(series_key);
             """)
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """One transaction: committed on success, rolled back on error, always closed
+        (sqlite3's own context manager commits but leaves the connection open)."""
         directory = os.path.dirname(self.path)
         if directory:
             os.makedirs(directory, exist_ok=True)
-        return sqlite3.connect(self.path, timeout=30)
+        db = sqlite3.connect(self.path, timeout=30)
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
 
     @staticmethod
     def _row(row: Optional[Tuple[Any, ...]]) -> Optional[SeriesEntry]:

@@ -69,8 +69,18 @@ Width counts as well as height, so cropped widescreen (e.g. 1920x800) uses the 1
 #### How it decides
 
 1. **File test:** a file is queued only if its video bitrate is above its tier's target plus a leeway (default 30%), so nothing is re-encoded to save a few MB. 4K files are skipped by default: re-encoding can drop HDR / Dolby Vision, and there are few of them. The video bitrate is the stream's own bitrate or MKV `BPS` tag, or else total minus audio. Missing audio bitrates are estimated at 64 kbps per channel.
-2. **Worker:** the first video stream is encoded to HEVC with `hevc_nvenc` (NVIDIA GPU, default) or `libx265` (CPU). Audio, subtitles and attachments are copied untouched. MKV and MP4 keep their container; anything else becomes MKV.
-3. **Post-processor:** the original is replaced only if the new file is at least 20% smaller. Otherwise the original stays, and the file is remembered (`rejected.json`) so it is not queued again unless its size changes.
+2. **Worker:** the first video stream is encoded (at the probed or remembered bitrate, see 3 and 4) to HEVC with `hevc_nvenc` (NVIDIA GPU, default) or `libx265` (CPU). Audio, subtitles and attachments are copied untouched. MKV and MP4 keep their container; anything else becomes MKV.
+3. **VMAF probe** (on by default): before the full encode, the worker encodes 6 samples of 10 s at a ladder of bitrates
+   (50/65/80/100/125% of the tier target, without rungs that would save less than 20% against the source) and scores
+   them with VMAF against the original. A binary search finds the cheapest bitrate that passes (mean >= 93 and 5th
+   percentile >= 85) in about 3 probes, which takes 1-2 minutes. Then one full encode runs at that bitrate. If nothing passes, the
+   file is left alone (and remembered in `rejected.json` like any file that doesn't shrink enough).
+4. **Per-show memory:** the choice goes into `bitrate_memory.json` in the plugin's profile folder, keyed by
+   `show|source codec|tier|source bitrate band|encoder`. Later episodes with a matching key use it without probing.
+   Different VMAF limits or a different tier target count as a new key, so they probe again. Delete an entry to force
+   a new probe. Without an ffmpeg with libvmaf (see [Quality Check](#ffmpeg-with-libvmaf)), the tier target is used as
+   before.
+5. **Post-processor:** the original is replaced only if the new file is at least 20% smaller. Otherwise the original stays, and the file is remembered (`rejected.json`) so it is not queued again unless its size changes.
 
 Files shorter than 60 seconds (samples, extras) are ignored. Every threshold is configurable in the plugin settings.
 
@@ -107,6 +117,8 @@ python3 -m unittest discover -s tests -v    # from the repo root
 
 Checks that a re-encoded file still looks like the original, with Netflix's **VMAF** metric (0-100; 93-95 is "can't
 tell the difference on a TV"). It runs **after** Bitrate Shrink in the Worker and Post-processor flows.
+Since Bitrate Shrink 0.5.0 picks its bitrate with a VMAF probe *before* encoding, Quality Check is an optional final
+check on the full file. Its retry and per-series history only matter when a full encode scores worse than its samples did.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
