@@ -21,8 +21,10 @@ Rule (defaults):
   * VMAF probe: before the full encode, a few 10 s samples are encoded at a ladder of
                 bitrates around the tier target (50-125%), scored with VMAF against the
                 original, and the cheapest bitrate that passes (mean >= 93, p5 >= 85) is
-                used. The choice is remembered per show and source (codec, resolution,
-                bitrate band) in bitrate_memory.json, so later episodes skip the probe.
+                used. The choice is kept as a preset per release (show, source codec,
+                resolution, frame rate, bit depth) and source bitrate in
+                bitrate_presets.json; a file within 10% of a preset's source bitrate
+                reuses it, anything further off is probed and becomes a new preset.
                 Without an ffmpeg that has libvmaf, the tier target is used as before.
   * hardlinks : files with more than one hardlink (e.g. still seeding in a torrent
                 client) are skipped at every stage, so seeded data is never rewritten.
@@ -65,7 +67,7 @@ SEASON_DIR = re.compile(r"^(season[\s._-]*\d+|s\d{1,3}|specials?)$", re.IGNORECA
 BTBN_URL = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
 # ffmpeg builds that may already have libvmaf, tried before the plugin's own download.
 KNOWN_FFMPEGS: Tuple[str, ...] = ("ffmpeg", "/usr/lib/btbn-ffmpeg/bin/ffmpeg")
-MEMORY_FILE = "bitrate_memory.json"
+MEMORY_FILE = "bitrate_presets.json"
 
 DEFAULTS: Dict[str, Any] = {
     "target_kbps_720": 1200,
@@ -86,6 +88,7 @@ DEFAULTS: Dict[str, Any] = {
     "probe_samples": 6,
     "probe_seconds": 10,
     "probe_ladder": "50,65,80,100,125",
+    "preset_tolerance_percent": 10,
     "vmaf_threads": 0,
     "vmaf_ffmpeg_path": "",
     "download_ffmpeg": True,
@@ -135,6 +138,7 @@ class Config:
     probe_samples: int
     probe_seconds: float
     probe_ladder: Tuple[int, ...]
+    preset_tolerance_percent: float
     vmaf_threads: int
     vmaf_ffmpeg_path: str
     download_ffmpeg: bool
@@ -166,6 +170,7 @@ class Config:
             probe_samples=max(int(_num(get("probe_samples"))), 1),
             probe_seconds=max(_num(get("probe_seconds")), 1.0),
             probe_ladder=parse_ladder(get("probe_ladder")),
+            preset_tolerance_percent=min(max(_num(get("preset_tolerance_percent")), 0.0), 100.0),
             vmaf_threads=max(int(_num(get("vmaf_threads"))), 0),
             vmaf_ffmpeg_path=str(raw.get("vmaf_ffmpeg_path") or "").strip(),
             download_ffmpeg=_bool(get("download_ffmpeg")),
@@ -188,6 +193,7 @@ class VideoInfo:
     audio_bps: float
     video_bps: float
     bitrate_source: str  # where video_bps came from
+    fps: float = 0.0     # 0 = unknown
 
     @property
     def tier(self) -> Tier:
@@ -256,6 +262,7 @@ try:
                 "vmaf_min_p5": {"label": "VMAF probe: ... and the 5th percentile (worst 5% of frames) is at least"},
                 "probe_samples": {"label": "VMAF probe: samples per file"},
                 "probe_seconds": {"label": "VMAF probe: length of each sample (seconds)"},
+                "preset_tolerance_percent": {"label": "VMAF probe: reuse a show's preset for sources within this much of its source bitrate (%); further off gets a new probe and preset"},
                 "probe_ladder": {"label": "VMAF probe: bitrates to try, as % of the tier target (comma-separated)"},
                 "vmaf_threads": {"label": "VMAF probe: CPU threads (0 = all)"},
                 "vmaf_ffmpeg_path": {"label": "VMAF probe: ffmpeg with libvmaf (empty = find or download one)"},
@@ -385,6 +392,7 @@ def analyse(info: Optional[JsonDict]) -> Optional[VideoInfo]:
         audio_bps=audio_bps,
         video_bps=video_bps,
         bitrate_source=source,
+        fps=frame_rate(v),
     )
 
 
@@ -699,71 +707,105 @@ def series_name(path: str) -> str:
     return os.path.basename(parent) or parent
 
 
-def bitrate_band(video_bps: float) -> str:
-    """Rough source bitrate band, so a show's 4 Mbps WEB-DLs and 15 Mbps remuxes
-    don't share a setting."""
-    kbps = video_bps / 1000
-    for limit in (3000, 6000, 10000, 20000):
-        if kbps < limit:
-            return f"<{limit // 1000}M"
-    return ">=20M"
+def frame_rate(stream: JsonDict) -> float:
+    """Frames per second from ffprobe's avg_frame_rate (or r_frame_rate), e.g. '24000/1001'."""
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        num, _, den = str(stream.get(key) or "").partition("/")
+        fps = _num(num) / _num(den) if _num(den) else _num(num)
+        if 0 < fps < 1000:
+            return fps
+    return 0.0
 
 
-def memory_key(path: str, info: VideoInfo, cfg: Config) -> str:
-    return f"{series_name(path)}|{info.codec}|{info.tier}|{bitrate_band(info.video_bps)}|{cfg.encoder}"
+def release_group(path: str, info: VideoInfo, cfg: Config) -> str:
+    """What must match exactly for a preset to be reused: the show, the source's video
+    codec, resolution tier, frame rate and bit depth, and our encoder. The source
+    bitrate is matched with a tolerance instead (see Memory.find). Audio is left out:
+    it is copied, and has no say in the video bitrate."""
+    fps = f"{round(info.fps)}fps" if info.fps else "?fps"
+    depth = "10bit" if re.search(r"p1[02]", info.pix_fmt) else "8bit"
+    return f"{series_name(path)}|{info.codec}|{info.tier}|{fps}|{depth}|{cfg.encoder}"
 
 
 @dataclass(frozen=True)
-class Remembered:
-    kbps: int        # 0 = no bitrate on the ladder passed: leave this source alone
-    min_mean: float  # the limits it was chosen with; other limits mean probe again
+class Preset:
+    source_kbps: int  # the source video bitrate it was probed on; reused within the tolerance
+    kbps: int         # chosen bitrate; 0 = no bitrate on the ladder passed: leave such files alone
+    min_mean: float   # the VMAF limits it was chosen with; other limits mean probe again
     min_p5: float
     target_kbps: int  # the tier target at the time; a changed target means probe again
     episodes: int
 
 
 class Memory:
-    """Chosen bitrate per show and source, in a small JSON file. Written atomically;
+    """Presets per release group, in a small JSON file:
+    {group: [preset, ...]}, one preset per distinct source bitrate. Written atomically;
     a lost update between two workers only costs one extra probe."""
 
     def __init__(self, path: str) -> None:
         self.path = path
 
-    def _load(self) -> Dict[str, JsonDict]:
+    def _load(self) -> Dict[str, List[JsonDict]]:
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 data = json.load(f)
         except (OSError, ValueError):
             return {}
-        return {str(k): v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): [p for p in v if isinstance(p, dict)] for k, v in data.items() if isinstance(v, list)}
 
-    def get(self, key: str, cfg: Config, target_kbps: int) -> Optional[Remembered]:
-        """The remembered choice, if it was made with the current limits and target."""
-        raw = self._load().get(key)
-        if raw is None:
-            return None
-        try:
-            entry = Remembered(int(raw["kbps"]), float(raw["min_mean"]), float(raw["min_p5"]),
-                               int(raw["target_kbps"]), int(raw.get("episodes", 0)))
-        except (KeyError, TypeError, ValueError):
-            return None
-        if (entry.min_mean, entry.min_p5, entry.target_kbps) != (cfg.vmaf_min_mean, cfg.vmaf_min_p5, target_kbps):
-            return None
-        return entry
-
-    def put(self, key: str, kbps: int, cfg: Config, target_kbps: int, score: Optional[Score]) -> None:
-        data = self._load()
-        old = data.get(key) or {}
-        data[key] = {"kbps": kbps, "min_mean": cfg.vmaf_min_mean, "min_p5": cfg.vmaf_min_p5,
-                     "target_kbps": target_kbps, "episodes": int(_num(old.get("episodes"))) + 1,
-                     "vmaf_mean": round(score.mean, 2) if score else old.get("vmaf_mean"),
-                     "vmaf_p5": round(score.p5, 2) if score else old.get("vmaf_p5"),
-                     "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    def _save(self, data: Dict[str, List[JsonDict]]) -> None:
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         tmp = f"{self.path}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=1, sort_keys=True)
         os.replace(tmp, self.path)
+
+    @staticmethod
+    def _preset(raw: JsonDict) -> Optional[Preset]:
+        try:
+            return Preset(int(raw["source_kbps"]), int(raw["kbps"]), float(raw["min_mean"]), float(raw["min_p5"]),
+                          int(raw["target_kbps"]), int(raw.get("episodes", 0)))
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def presets(self, group: str) -> List[Preset]:
+        return [p for p in (self._preset(raw) for raw in self._load().get(group, [])) if p is not None]
+
+    def find(self, group: str, source_kbps: float, cfg: Config, target_kbps: int) -> Optional[Preset]:
+        """The preset whose source bitrate is closest to this file's, if it is within
+        the tolerance and was chosen with the current VMAF limits and tier target."""
+        usable = [p for p in self.presets(group)
+                  if (p.min_mean, p.min_p5, p.target_kbps) == (cfg.vmaf_min_mean, cfg.vmaf_min_p5, target_kbps)
+                  and p.source_kbps > 0
+                  and abs(source_kbps - p.source_kbps) <= p.source_kbps * cfg.preset_tolerance_percent / 100]
+        return min(usable, key=lambda p: abs(source_kbps - p.source_kbps), default=None)
+
+    def used(self, group: str, preset: Preset) -> None:
+        """Count one more episode for an existing preset."""
+        data = self._load()
+        for raw in data.get(group, []):
+            if self._preset(raw) == preset:
+                raw["episodes"] = preset.episodes + 1
+                raw["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                break
+        self._save(data)
+
+    def add(self, group: str, source_kbps: int, kbps: int, cfg: Config, target_kbps: int,
+            score: Optional[Score]) -> None:
+        """Add a newly probed preset next to the existing ones. Nothing is ever replaced:
+        presets made with other VMAF limits or another target are only ignored by find(),
+        so they count again if those settings come back."""
+        data = self._load()
+        kept = list(data.get(group, []))
+        kept.append({"source_kbps": source_kbps, "kbps": kbps, "min_mean": cfg.vmaf_min_mean,
+                     "min_p5": cfg.vmaf_min_p5, "target_kbps": target_kbps, "episodes": 1,
+                     "vmaf_mean": round(score.mean, 2) if score else None,
+                     "vmaf_p5": round(score.p5, 2) if score else None,
+                     "updated": time.strftime("%Y-%m-%dT%H:%M:%S")})
+        data[group] = sorted(kept, key=lambda raw: int(_num(raw.get("source_kbps"))))
+        self._save(data)
 
 
 @dataclass(frozen=True)
@@ -775,20 +817,22 @@ class Choice:
 def choose_bitrate(path: str, info: VideoInfo, cfg: Config, target_kbps: int, work_dir: str,
                    log: Optional[List[str]] = None, base: Optional[str] = None,
                    source_file: Optional[str] = None) -> Choice:
-    """The bitrate to encode at: remembered for this show and source, else probed
-    with VMAF, else (probe off or no libvmaf) the tier target. `path` is the
-    library path (it names the show); `source_file` the file to sample, if different."""
+    """The bitrate to encode at: a remembered preset for this kind of release, else
+    probed with VMAF (and remembered), else (probe off or no libvmaf) the tier target.
+    `path` is the library path (it names the show); `source_file` the file to sample."""
     if not cfg.vmaf_probe:
         return Choice(target_kbps, "VMAF probe off, tier target")
     base = base or profile_dir()
     memory = Memory(os.path.join(base, MEMORY_FILE))
-    key = memory_key(path, info, cfg)
-    known = memory.get(key, cfg, target_kbps)
+    group = release_group(path, info, cfg)
+    source_kbps = int(info.video_bps / 1000)
+    known = memory.find(group, source_kbps, cfg, target_kbps)
     if known is not None:
-        memory.put(key, known.kbps, cfg, target_kbps, None)
+        memory.used(group, known)
+        what = f"preset for '{group}' at ~{known.source_kbps} kbps source (this one {source_kbps})"
         if known.kbps:
-            return Choice(known.kbps, f"remembered for '{key}'")
-        return Choice(0, f"remembered for '{key}': no bitrate on the ladder passed VMAF")
+            return Choice(known.kbps, what)
+        return Choice(0, f"{what}: no bitrate on the ladder passed VMAF")
 
     rungs = ladder(cfg, info, target_kbps)
     if not rungs:
@@ -797,7 +841,7 @@ def choose_bitrate(path: str, info: VideoInfo, cfg: Config, target_kbps: int, wo
     if ffmpeg is None:
         return Choice(target_kbps, "no ffmpeg with libvmaf, tier target")
 
-    _log(log, f"probing {', '.join(str(k) for k in rungs)} kbps for '{key}'")
+    _log(log, f"new release '{group}' at {source_kbps} kbps: probing {', '.join(str(k) for k in rungs)} kbps")
     results: Dict[int, Score] = {}
 
     def passes(kbps: int) -> bool:
@@ -808,7 +852,7 @@ def choose_bitrate(path: str, info: VideoInfo, cfg: Config, target_kbps: int, wo
     if all(s.frames == 0 for s in results.values()):
         # Nothing could be scored (e.g. the GPU encoder failed): don't remember that.
         return Choice(target_kbps, "VMAF probe could not score any sample, tier target")
-    memory.put(key, best or 0, cfg, target_kbps, results.get(best) if best else None)
+    memory.add(group, source_kbps, best or 0, cfg, target_kbps, results.get(best) if best else None)
     if best is None:
         return Choice(0, f"no bitrate up to {rungs[-1]} kbps passed VMAF")
     return Choice(best, f"VMAF probe picked {best} kbps")

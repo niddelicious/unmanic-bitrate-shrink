@@ -22,10 +22,11 @@ def config(**overrides: Any) -> bs.Config:
     return bs.Config.from_mapping(raw)
 
 
-def video(video_kbps: float = 6000, width: int = 1920, height: int = 1080, duration: float = 2400.0) -> bs.VideoInfo:
-    return bs.VideoInfo(codec="h264", pix_fmt="yuv420p", width=width, height=height, duration=duration,
+def video(video_kbps: float = 6000, width: int = 1920, height: int = 1080, duration: float = 2400.0,
+          fps: float = 23.976, codec: str = "h264", pix_fmt: str = "yuv420p") -> bs.VideoInfo:
+    return bs.VideoInfo(codec=codec, pix_fmt=pix_fmt, width=width, height=height, duration=duration,
                         size=video_kbps * 1000 * duration / 8, total_bps=video_kbps * 1000, audio_bps=0.0,
-                        video_bps=video_kbps * 1000, bitrate_source="test")
+                        video_bps=video_kbps * 1000, bitrate_source="test", fps=fps)
 
 
 def score(passed: bool) -> bs.Score:
@@ -125,7 +126,38 @@ class ScoringTest(unittest.TestCase):
         self.assertGreater(cmd.index("-ss"), cmd.index("/s.mkv"))
 
 
+class FrameRateTest(unittest.TestCase):
+    def test_parses_fractions(self) -> None:
+        self.assertAlmostEqual(bs.frame_rate({"avg_frame_rate": "24000/1001"}), 23.976, places=3)
+        self.assertEqual(bs.frame_rate({"avg_frame_rate": "0/0", "r_frame_rate": "50/1"}), 50)
+
+    def test_unknown(self) -> None:
+        self.assertEqual(bs.frame_rate({}), 0.0)
+        self.assertEqual(bs.frame_rate({"avg_frame_rate": "abc"}), 0.0)
+
+
+class ReleaseGroupTest(unittest.TestCase):
+    def test_same_kind_of_release_shares_a_group(self) -> None:
+        cfg = config()
+        group = bs.release_group(EPISODE, video(6000, fps=23.976), cfg)
+        self.assertEqual(group, "Show|h264|1080|24fps|8bit|hevc_nvenc")
+        # bitrate is not part of the group: it is matched with a tolerance
+        self.assertEqual(group, bs.release_group("/library/tv/Show/Season 02/x.mkv", video(15000, fps=24), cfg))
+
+    def test_other_shows_codecs_tiers_rates_depths_and_encoders_differ(self) -> None:
+        cfg = config()
+        group = bs.release_group(EPISODE, video(6000), cfg)
+        self.assertNotEqual(group, bs.release_group("/library/tv/Other/Season 01/x.mkv", video(6000), cfg))
+        self.assertNotEqual(group, bs.release_group(EPISODE, video(6000, codec="mpeg2video"), cfg))
+        self.assertNotEqual(group, bs.release_group(EPISODE, video(6000, 1280, 720), cfg))
+        self.assertNotEqual(group, bs.release_group(EPISODE, video(6000, fps=59.94), cfg))
+        self.assertNotEqual(group, bs.release_group(EPISODE, video(6000, pix_fmt="yuv420p10le"), cfg))
+        self.assertNotEqual(group, bs.release_group(EPISODE, video(6000), config(encoder="libx265")))
+
+
 class MemoryTest(unittest.TestCase):
+    G = "Show|h264|1080|24fps|8bit|hevc_nvenc"
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.memory = bs.Memory(os.path.join(self.tmp.name, bs.MEMORY_FILE))
@@ -135,33 +167,68 @@ class MemoryTest(unittest.TestCase):
 
     def test_round_trip(self) -> None:
         cfg = config()
-        self.assertIsNone(self.memory.get("k", cfg, 2000))
-        self.memory.put("k", 1300, cfg, 2000, score(True))
-        entry = self.memory.get("k", cfg, 2000)
-        assert entry is not None
-        self.assertEqual((entry.kbps, entry.episodes), (1300, 1))
+        self.assertIsNone(self.memory.find(self.G, 3500, cfg, 2000))
+        self.memory.add(self.G, 3500, 1300, cfg, 2000, score(True))
+        preset = self.memory.find(self.G, 3500, cfg, 2000)
+        assert preset is not None
+        self.assertEqual((preset.source_kbps, preset.kbps, preset.episodes), (3500, 1300, 1))
+        self.memory.used(self.G, preset)
+        again = self.memory.find(self.G, 3500, cfg, 2000)
+        assert again is not None
+        self.assertEqual(again.episodes, 2)
 
-    def test_changed_limits_or_target_forget_the_choice(self) -> None:
-        self.memory.put("k", 1300, config(), 2000, score(True))
-        self.assertIsNone(self.memory.get("k", config(vmaf_min_mean=95), 2000))
-        self.assertIsNone(self.memory.get("k", config(), 2400))
-
-    def test_corrupt_file_is_empty_memory(self) -> None:
-        with open(self.memory.path, "w", encoding="utf-8") as f:
-            f.write("{not json")
-        self.assertIsNone(self.memory.get("k", config(), 2000))
-        self.memory.put("k", 1600, config(), 2000, None)  # and it recovers
-        self.assertIsNotNone(self.memory.get("k", config(), 2000))
-
-    def test_key_separates_shows_sources_and_encoders(self) -> None:
+    def test_reused_within_ten_percent(self) -> None:
         cfg = config()
-        key = bs.memory_key(EPISODE, video(6000), cfg)
-        self.assertTrue(key.startswith("Show|h264|1080|"))
-        self.assertEqual(key, bs.memory_key("/library/tv/Show/Season 02/x.mkv", video(7000), cfg))
-        self.assertNotEqual(key, bs.memory_key("/library/tv/Other/Season 01/x.mkv", video(6000), cfg))
-        self.assertNotEqual(key, bs.memory_key(EPISODE, video(15000), cfg))
-        self.assertNotEqual(key, bs.memory_key(EPISODE, video(6000), config(encoder="libx265")))
-        self.assertNotEqual(key, bs.memory_key(EPISODE, video(6000, 1280, 720), cfg))
+        self.memory.add(self.G, 3500, 1300, cfg, 2000, score(True))
+        for kbps in (3150, 3400, 3850):
+            self.assertIsNotNone(self.memory.find(self.G, kbps, cfg, 2000), kbps)
+
+    def test_not_reused_further_off(self) -> None:
+        cfg = config()
+        self.memory.add(self.G, 3500, 1300, cfg, 2000, score(True))
+        for kbps in (3100, 3900, 8000):
+            self.assertIsNone(self.memory.find(self.G, kbps, cfg, 2000), kbps)
+        self.assertIsNone(self.memory.find("Other|h264|1080|24fps|8bit|hevc_nvenc", 3500, cfg, 2000))
+
+    def test_tolerance_is_a_setting(self) -> None:
+        self.memory.add(self.G, 3500, 1300, config(), 2000, score(True))
+        self.assertIsNotNone(self.memory.find(self.G, 4300, config(preset_tolerance_percent=25), 2000))
+        self.assertIsNone(self.memory.find(self.G, 3600, config(preset_tolerance_percent=0), 2000))
+
+    def test_several_presets_per_show_closest_wins(self) -> None:
+        cfg = config()
+        self.memory.add(self.G, 3500, 1300, cfg, 2000, score(True))
+        self.memory.add(self.G, 8000, 2000, cfg, 2000, score(True))
+        self.memory.add(self.G, 12000, 2500, cfg, 2000, score(True))
+        presets = self.memory.presets(self.G)
+        self.assertEqual([p.source_kbps for p in presets], [3500, 8000, 12000])  # added, never replaced
+        found = self.memory.find(self.G, 7700, cfg, 2000)
+        assert found is not None
+        self.assertEqual(found.kbps, 2000)
+        found = self.memory.find(self.G, 3600, cfg, 2000)
+        assert found is not None
+        self.assertEqual(found.kbps, 1300)
+
+    def test_presets_from_other_settings_are_kept(self) -> None:
+        self.memory.add(self.G, 3500, 1300, config(), 2000, score(True))
+        self.memory.add(self.G, 3500, 1600, config(vmaf_min_mean=95), 2000, score(True))
+        self.assertEqual(len(self.memory.presets(self.G)), 2)
+        old = self.memory.find(self.G, 3500, config(), 2000)  # switching back finds the old one again
+        assert old is not None
+        self.assertEqual(old.kbps, 1300)
+
+    def test_changed_limits_or_target_probe_again(self) -> None:
+        self.memory.add(self.G, 3500, 1300, config(), 2000, score(True))
+        self.assertIsNone(self.memory.find(self.G, 3500, config(vmaf_min_mean=95), 2000))
+        self.assertIsNone(self.memory.find(self.G, 3500, config(), 2400))
+
+    def test_corrupt_or_old_format_file_is_empty_memory(self) -> None:
+        for content in ("{not json", json.dumps({self.G: {"kbps": 1300}}), "[1, 2]"):
+            with open(self.memory.path, "w", encoding="utf-8") as f:
+                f.write(content)
+            self.assertIsNone(self.memory.find(self.G, 3500, config(), 2000))
+        self.memory.add(self.G, 3500, 1600, config(), 2000, None)  # and it recovers
+        self.assertIsNotNone(self.memory.find(self.G, 3500, config(), 2000))
 
 
 class ChooseBitrateTest(unittest.TestCase):
@@ -194,7 +261,20 @@ class ChooseBitrateTest(unittest.TestCase):
         self._choose()
         self.probed.clear()
         self.threshold = 99999  # would fail everything if probed again
-        self.assertEqual(self._choose().kbps, 1300)
+        self.assertEqual(self._choose(info=video(6400)).kbps, 1300)  # within 10%
+        self.assertEqual(self.probed, [])
+
+    def test_a_different_release_of_the_show_gets_its_own_preset(self) -> None:
+        self._choose()  # 6000 kbps source -> 1300
+        self.probed.clear()
+        self.threshold = 1600
+        self.assertEqual(self._choose(info=video(12000)).kbps, 1600)  # far off: probed
+        self.assertNotEqual(self.probed, [])
+        self.probed.clear()
+        self.assertEqual(self._choose(info=video(6000, fps=50)).kbps, 1600)  # other frame rate: probed
+        self.assertNotEqual(self.probed, [])
+        self.probed.clear()
+        self.assertEqual(self._choose(info=video(5800)).kbps, 1300)  # the first one still holds
         self.assertEqual(self.probed, [])
 
     def test_probe_off_uses_the_target(self) -> None:

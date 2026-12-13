@@ -7,3 +7,5 @@ rejected.json.tmp
 bitrate_memory.json
 bitrate_memory.json.*.tmp
 ffmpeg-vmaf/
+bitrate_presets.json
+bitrate_presets.json.*.tmp

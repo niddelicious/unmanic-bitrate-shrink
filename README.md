@@ -75,10 +75,13 @@ Width counts as well as height, so cropped widescreen (e.g. 1920x800) uses the 1
    them with VMAF against the original. A binary search finds the cheapest bitrate that passes (mean >= 93 and 5th
    percentile >= 85) in about 3 probes, which takes 1-2 minutes. Then one full encode runs at that bitrate. If nothing passes, the
    file is left alone (and remembered in `rejected.json` like any file that doesn't shrink enough).
-4. **Per-show memory:** the choice goes into `bitrate_memory.json` in the plugin's profile folder, keyed by
-   `show|source codec|tier|source bitrate band|encoder`. Later episodes with a matching key use it without probing.
-   Different VMAF limits or a different tier target count as a new key, so they probe again. Delete an entry to force
-   a new probe. Without an ffmpeg with libvmaf (see [Quality Check](#ffmpeg-with-libvmaf)), the tier target is used as
+4. **Presets per release:** each probe result goes into `bitrate_presets.json` in the plugin's profile folder, grouped by
+   `show|source codec|tier|frame rate|bit depth|encoder`, with the source's video bitrate. A later file in the same group
+   whose source bitrate is within 10% (`preset_tolerance_percent`) of a preset reuses it without probing; the closest
+   preset wins. Anything else (another codec, resolution, frame rate or bit depth, or a source bitrate further off) is
+   probed and added as a new preset, so one show can hold several. Presets are never replaced or removed by the plugin. Audio isn't part of it: it is copied and doesn't
+   affect the video bitrate. Different VMAF limits or a different tier target probe again. Delete a preset to force a
+   new probe. Without an ffmpeg with libvmaf (see [Quality Check](#ffmpeg-with-libvmaf)), the tier target is used as
    before.
 5. **Post-processor:** the original is replaced only if the new file is at least 20% smaller. Otherwise the original stays, and the file is remembered (`rejected.json`) so it is not queued again unless its size changes.
 
