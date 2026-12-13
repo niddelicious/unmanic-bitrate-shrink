@@ -19,6 +19,18 @@ https://git.nidde.nu/Python/unmanic-bitrate-shrink/raw/branch/repo/repo.json
 
 Then install plugins from it like any other repository.
 
+### Installing without the repository
+
+Unmanic doesn't fetch a custom repository itself: its central server at `api.unmanic.app` fetches `repo.json` and hands
+it back. If that server can't reach git.nidde.nu (for example because Cloudflare challenges it), Unmanic logs
+"Repo metadata missing name" and lists no plugins, even though the URL opens fine in a browser.
+
+Install from the zip instead. Download `<plugin_id>/<plugin_id>-<version>.zip` from the `repo` branch, e.g.
+`https://git.nidde.nu/Python/unmanic-bitrate-shrink/raw/branch/repo/bitrate_shrink/bitrate_shrink-0.6.0.zip`, and upload
+it under **Plugins → Install → Install from zip** in the Unmanic UI (API: `POST /unmanic/api/v2/upload/plugin/file`).
+Do the same for each update. Copying files into `.unmanic/plugins/` is **not** enough: Unmanic only lists plugins that
+are recorded in its database.
+
 ## Layout
 
 ```
@@ -93,8 +105,8 @@ If Sonarr/Radarr hardlink downloads into the library, the library file and the t
 
 #### Install
 
-1. Install **Bitrate Shrink** from this repository in Unmanic (see [Using the repository](#using-the-repository)), or copy
-   `source/bitrate_shrink/` to `<unmanic config>/.unmanic/plugins/bitrate_shrink/` and restart the Unmanic container.
+1. Install **Bitrate Shrink** from this repository in Unmanic (see [Using the repository](#using-the-repository)), or
+   upload its zip by hand (see [Installing without the repository](#installing-without-the-repository)).
 2. In the library's plugin flow, enable **Bitrate Shrink** in all three stages: File Test, Worker and Post-processor. Disable other video transcode plugins on that library.
 
 For GPU encoding, the container needs the NVIDIA GPU passed through, with `NVIDIA_DRIVER_CAPABILITIES` including `video`.
