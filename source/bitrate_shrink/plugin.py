@@ -35,10 +35,15 @@ Rule (defaults):
 Also runs standalone as a dry-run report (nothing is changed):
   python3 plugin.py /library/tv
   python3 plugin.py /library/tv --csv /config/bitrate_report.csv
+
+Total Space Saved (also the "Bitrate Shrink" Data Panel in Unmanic):
+  python3 plugin.py --space-saved --profile /config/.unmanic/userdata/bitrate_shrink
+  python3 plugin.py --backfill-sizes /config/.unmanic/logs/unmanic.log* --profile /config/.unmanic/userdata/bitrate_shrink
 """
 from __future__ import annotations
 
 import csv
+import html
 import json
 import logging
 import math
@@ -75,6 +80,8 @@ MEMORY_FILE = "bitrate_presets.json"
 CONVERTED_FILE = "converted.json"
 # ...and tagged, so a conversion is recognised even after Sonarr renames or moves it.
 OUTPUT_TAG = "BITRATE_SHRINK"
+# Running total of space saved, rewritten from converted.json after every conversion.
+SPACE_SAVED_FILE = "space_saved.json"
 
 DEFAULTS: Dict[str, Any] = {
     "target_kbps_720": 1200,
@@ -298,8 +305,8 @@ def load_config(library_id: Optional[int] = None) -> Config:
 # --------------------------------------------------------------------------
 def profile_dir() -> str:
     """Folder for rejected.json, the bitrate memory and a downloaded ffmpeg."""
-    base: Optional[str] = None
-    if HAVE_UNMANIC:
+    base: Optional[str] = os.environ.get("BITRATE_SHRINK_PROFILE") or None  # set by the CLI's --profile
+    if not base and HAVE_UNMANIC:
         try:
             base = Settings().get_profile_directory()
         except Exception:
@@ -360,6 +367,235 @@ def remember_converted(path: str, record: JsonDict) -> None:
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1, sort_keys=True)
     os.replace(tmp, _converted_file())
+    write_space_saved(data)
+
+
+# --------------------------------------------------------------------------
+# Total Space Saved: sizes before and after, from converted.json
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Saving:
+    """Space saved by a set of conversions. `unknown` counts records without both sizes."""
+    files: int = 0
+    original_bytes: int = 0
+    new_bytes: int = 0
+    unknown: int = 0
+
+    @property
+    def saved_bytes(self) -> int:
+        return self.original_bytes - self.new_bytes
+
+    @property
+    def percent(self) -> float:
+        return 100.0 * self.saved_bytes / self.original_bytes if self.original_bytes else 0.0
+
+    def add(self, sizes: Optional[Tuple[int, int]]) -> "Saving":
+        if sizes is None:
+            return Saving(self.files, self.original_bytes, self.new_bytes, self.unknown + 1)
+        return Saving(self.files + 1, self.original_bytes + sizes[0], self.new_bytes + sizes[1], self.unknown)
+
+    def as_json(self) -> JsonDict:
+        return {"files": self.files, "original_bytes": self.original_bytes, "new_bytes": self.new_bytes,
+                "saved_bytes": self.saved_bytes, "saved_percent": round(self.percent, 1),
+                "saved_human": human_size(self.saved_bytes), "files_without_sizes": self.unknown}
+
+
+def _size(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value) if value > 0 else None
+
+
+def record_sizes(record: Mapping[str, Any]) -> Optional[Tuple[int, int]]:
+    """(original size, new size) of one converted.json record, or None if either is missing."""
+    before, after = _size(record.get("source_size")), _size(record.get("size"))
+    return (before, after) if before is not None and after is not None else None
+
+
+def space_saved(records: Mapping[str, Mapping[str, Any]]) -> Saving:
+    total = Saving()
+    for record in records.values():
+        total = total.add(record_sizes(record))
+    return total
+
+
+def space_saved_by_show(records: Mapping[str, Mapping[str, Any]]) -> Dict[str, Saving]:
+    shows: Dict[str, Saving] = {}
+    for path, record in records.items():
+        show = series_name(path)
+        shows[show] = shows.get(show, Saving()).add(record_sizes(record))
+    return dict(sorted(shows.items(), key=lambda kv: (-kv[1].saved_bytes, kv[0].lower())))
+
+
+def human_size(n: float) -> str:
+    """Bytes in decimal units, the way file managers and drives count: 1.23 GB."""
+    sign = "-" if n < 0 else ""
+    value = float(abs(n))
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1000:
+            return f"{sign}{value:.0f} {unit}" if unit == "B" else f"{sign}{value:.1f} {unit}"
+        value /= 1000
+    return f"{sign}{value:.2f} TB"
+
+
+def space_saved_summary(records: Mapping[str, Mapping[str, Any]]) -> JsonDict:
+    total = space_saved(records)
+    summary = total.as_json()
+    summary["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    summary["by_show"] = {show: s.as_json() for show, s in space_saved_by_show(records).items()}
+    return summary
+
+
+def write_space_saved(records: Mapping[str, Mapping[str, Any]]) -> None:
+    """Rewrite space_saved.json from the records; never fails the caller."""
+    path = os.path.join(os.path.dirname(_converted_file()), SPACE_SAVED_FILE)
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(space_saved_summary(records), f, indent=1)
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.warning("Could not write %s: %s", path, e)
+
+
+def space_saved_text(records: Mapping[str, Mapping[str, Any]]) -> str:
+    total = space_saved(records)
+    lines = [f"Total Space Saved: {human_size(total.saved_bytes)} over {total.files} files "
+             f"({human_size(total.original_bytes)} -> {human_size(total.new_bytes)}, {total.percent:.0f}% smaller)"]
+    if total.unknown:
+        lines.append(f"  ({total.unknown} converted files have no recorded sizes)")
+    for show, s in space_saved_by_show(records).items():
+        lines.append(f"  {human_size(s.saved_bytes):>9}  {s.files:3d} files  {show}")
+    return "\n".join(lines)
+
+
+def space_saved_html(records: Mapping[str, Mapping[str, Any]], recent: int = 25) -> str:
+    """The Data Panel page: the total, per show, and the latest conversions."""
+    esc = html.escape
+    total = space_saved(records)
+    shows = "".join(
+        f"<tr><td>{esc(show)}</td><td class=n>{s.files}</td><td class=n>{esc(human_size(s.original_bytes))}</td>"
+        f"<td class=n>{esc(human_size(s.new_bytes))}</td><td class=n><b>{esc(human_size(s.saved_bytes))}</b></td>"
+        f"<td class=n>{s.percent:.0f}%</td></tr>"
+        for show, s in space_saved_by_show(records).items() if s.files)
+    latest = sorted(records.items(), key=lambda kv: str(kv[1].get("date", "")), reverse=True)[:recent]
+    rows = []
+    for path, record in latest:
+        sizes = record_sizes(record)
+        saved = f"{esc(human_size(sizes[0] - sizes[1]))}" if sizes else "?"
+        rows.append(f"<tr><td>{esc(str(record.get('date', '')))}</td><td>{esc(os.path.basename(path))}</td>"
+                    f"<td class=n>{esc(human_size(sizes[0])) if sizes else '?'}</td>"
+                    f"<td class=n>{esc(human_size(sizes[1])) if sizes else '?'}</td><td class=n>{saved}</td>"
+                    f"<td class=n>{esc(str(record.get('kbps', record.get('video_kbps', '?'))))}</td></tr>")
+    unknown = (f"<p class=dim>{total.unknown} converted files have no recorded sizes and are not counted.</p>"
+               if total.unknown else "")
+    return (
+        "<!doctype html><html><head><meta charset=utf-8><title>Bitrate Shrink: Total Space Saved</title><style>"
+        "body{font-family:system-ui,sans-serif;margin:1.5rem;color:#ddd;background:#1e1e1e}"
+        "h1{font-size:1.1rem;font-weight:500;margin:0;color:#aaa}.big{font-size:2.6rem;font-weight:700;margin:.2rem 0}"
+        "table{border-collapse:collapse;margin:.5rem 0 1.5rem;font-size:.9rem}"
+        "td,th{padding:.25rem .7rem;border-bottom:1px solid #333;text-align:left}.n{text-align:right}"
+        "h2{font-size:1rem;margin-top:1.5rem}.dim{color:#888}</style></head><body>"
+        f"<h1>Bitrate Shrink: Total Space Saved</h1><div class=big>{esc(human_size(total.saved_bytes))}</div>"
+        f"<div class=dim>{total.files} files, {esc(human_size(total.original_bytes))} &rarr; "
+        f"{esc(human_size(total.new_bytes))} ({total.percent:.0f}% smaller)</div>{unknown}"
+        "<h2>By show</h2><table><tr><th>Show</th><th class=n>Files</th><th class=n>Before</th><th class=n>After</th>"
+        f"<th class=n>Saved</th><th class=n></th></tr>{shows}</table>"
+        f"<h2>Latest {len(rows)} conversions</h2><table><tr><th>Date</th><th>File</th><th class=n>Before</th>"
+        f"<th class=n>After</th><th class=n>Saved</th><th class=n>kbps</th></tr>{''.join(rows)}</table>"
+        "</body></html>")
+
+
+def render_frontend_panel(data: RunnerData, **kwargs: Any) -> RunnerData:
+    """Unmanic Data Panel (Data Panels menu): the Total Space Saved report."""
+    data["content_type"] = "text/html"
+    data["content"] = space_saved_html(load_converted())
+    return data
+
+
+# Lines the post-processor logs: "Replacing '<source>': 1234 MB -> 567 MB"
+REPLACING_LINE = re.compile(r"Replacing '(?P<source>.+?)': (?P<before>\d+) MB -> (?P<after>\d+) MB")
+
+
+def sizes_from_log(lines: Sequence[str]) -> Dict[str, Tuple[int, int]]:
+    """{source path: (bytes before, bytes after)} from Unmanic log lines, accurate to 1 MB."""
+    found: Dict[str, Tuple[int, int]] = {}
+    for line in lines:
+        m = REPLACING_LINE.search(line)
+        if m:
+            found[m.group("source")] = (int(m.group("before")) * 1_000_000, int(m.group("after")) * 1_000_000)
+    return found
+
+
+def _episode_key(path: str) -> Optional[Tuple[str, str]]:
+    m = EPISODE.search(os.path.basename(path))
+    return (os.path.dirname(path), re.sub(r"[ ._-]", "", m.group(0)).upper()) if m else None
+
+
+def backfill_sizes(records: Mapping[str, JsonDict], logged: Mapping[str, Tuple[int, int]],
+                   size_of: Callable[[str], Optional[int]]) -> Tuple[Dict[str, JsonDict], List[str]]:
+    """Fill in missing sizes: the new size from the file itself, the original size from a
+    logged 'Replacing' line for the same source (or the same folder and episode, for records
+    without a source). Never changes a size that is already recorded. Returns the records and
+    the output paths that changed."""
+    by_episode: Dict[Tuple[str, str], Tuple[int, int]] = {}
+    for logged_source, logged_sizes in logged.items():
+        logged_key = _episode_key(logged_source)
+        if logged_key:
+            by_episode[logged_key] = logged_sizes
+    out: Dict[str, JsonDict] = {}
+    changed: List[str] = []
+    for path, record in records.items():
+        new = dict(record)
+        if _size(new.get("size")) is None:
+            current = size_of(path)
+            if current:
+                new["size"] = current
+        if _size(new.get("source_size")) is None:
+            source = new.get("source")
+            key = _episode_key(path)
+            sizes = logged.get(source) if isinstance(source, str) else None
+            if sizes is None and key is not None:
+                sizes = by_episode.get(key)
+            if sizes is not None:
+                new["source_size"] = sizes[0]
+                new["source_size_estimated"] = True
+                if _size(new.get("size")) is None:
+                    new["size"] = sizes[1]
+        if new != record:
+            changed.append(path)
+        out[path] = new
+    return out, changed
+
+
+def _file_size(path: str) -> Optional[int]:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
+def run_backfill(log_paths: Sequence[str]) -> List[str]:
+    """CLI: fill missing sizes in converted.json from the files and the given Unmanic logs."""
+    lines: List[str] = []
+    for log_path in log_paths:
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                lines.extend(f)
+        except OSError as e:
+            print(f"Skipping {log_path}: {e}")
+    records = load_converted()
+    updated, changed = backfill_sizes(records, sizes_from_log(lines), _file_size)
+    if changed:
+        tmp = _converted_file() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(updated, f, indent=1, sort_keys=True)
+        os.replace(tmp, _converted_file())
+    write_space_saved(updated)
+    for path in changed:
+        print(f"Filled sizes: {path}")
+    print(space_saved_text(updated))
+    return changed
 
 
 def output_tag(raw: Optional[JsonDict]) -> Optional[JsonDict]:
@@ -1095,6 +1331,8 @@ def on_postprocessor_file_movement(data: RunnerData, **kwargs: Any) -> RunnerDat
                    "date": time.strftime("%Y-%m-%d %H:%M:%S")})
     try:
         remember_converted(output, record)
+        logger.info("Saved %s; %s", human_size(old_size - new_size),
+                    space_saved_text(load_converted()).splitlines()[0])
     except OSError as e:
         logger.warning("Could not record '%s' as converted: %s", output, e)
     return data
@@ -1270,6 +1508,24 @@ def _parse_args(argv: List[str]) -> Tuple[str, Optional[str]]:
     return argv[1], csv_out
 
 
+def _take_profile(argv: List[str]) -> List[str]:
+    """Remove '--profile DIR' from argv and use DIR for converted.json and space_saved.json."""
+    if "--profile" in argv:
+        i = argv.index("--profile")
+        if i + 1 >= len(argv):
+            print("--profile needs a folder, e.g. /config/.unmanic/userdata/bitrate_shrink")
+            sys.exit(1)
+        os.environ["BITRATE_SHRINK_PROFILE"] = argv[i + 1]
+        argv = argv[:i] + argv[i + 2:]
+    return argv
+
+
 if __name__ == "__main__":
-    root_dir, csv_file = _parse_args(sys.argv)
-    dry_run(root_dir, csv_file)
+    sys.argv = _take_profile(sys.argv)
+    if len(sys.argv) > 1 and sys.argv[1] == "--space-saved":
+        print(space_saved_text(load_converted()))
+    elif len(sys.argv) > 1 and sys.argv[1] == "--backfill-sizes":
+        run_backfill(sys.argv[2:])
+    else:
+        root_dir, csv_file = _parse_args(sys.argv)
+        dry_run(root_dir, csv_file)

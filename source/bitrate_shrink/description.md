@@ -21,6 +21,13 @@ In order:
 6. **Hardlinks:** files that are still seeding (more than one hardlink) are skipped by default. Converting them would be **safe**: Unmanic removes the library's link and moves the new file in, so the torrent's copy is never touched. But it frees no space until the torrent is removed, and until then the show takes the old *and* the new file. Turn the setting off to convert them anyway (e.g. when qbit_manage cleans up torrents whose library link is gone).
 7. **Never twice:** every output is recorded in `converted.json` with the settings it was made with (bitrate, encoder, preset group, source, sizes, date) and tagged inside the file (`BITRATE_SHRINK`). A file in that list at the same size, or with the tag, is never queued again, even after Sonarr renames or moves it.
 
+8. **Total Space Saved:** every record keeps the size before and after, and the running total is shown in Unmanic under **Data Panels → Bitrate Shrink** (total, per show and the latest conversions). It is also written to `space_saved.json` next to `converted.json` after each conversion, and logged with each replaced file. Older records without sizes can be filled in from Unmanic's log (sizes to the nearest MB) and the files themselves; recorded sizes are never changed:
+
+```
+python3 /config/.unmanic/plugins/bitrate_shrink/plugin.py --backfill-sizes /config/.unmanic/logs/unmanic.log* --profile /config/.unmanic/userdata/bitrate_shrink
+python3 /config/.unmanic/plugins/bitrate_shrink/plugin.py --space-saved --profile /config/.unmanic/userdata/bitrate_shrink
+```
+
 The probe needs an ffmpeg with libvmaf. The one in the Unmanic image has none, so a static build is downloaded once (shared with Quality Check). Without one, the fixed tier target is used.
 
 Enable it in all three stages of the library's plugin flow.

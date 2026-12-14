@@ -148,6 +148,18 @@ For GPU encoding, the container needs the NVIDIA GPU passed through, with `NVIDI
 docker exec unmanic python3 /config/.unmanic/plugins/bitrate_shrink/plugin.py /library/tv --csv /config/bitrate_report.csv
 ```
 
+#### Total Space Saved
+
+Each conversion is recorded with its size before and after. The running total, per show and the latest
+conversions, is in Unmanic under **Data Panels → Bitrate Shrink**, and in `space_saved.json` next to
+`converted.json` in `/config/.unmanic/userdata/bitrate_shrink/`. From a shell:
+
+```sh
+docker exec unmanic python3 /config/.unmanic/plugins/bitrate_shrink/plugin.py --space-saved --profile /config/.unmanic/userdata/bitrate_shrink
+# fill in sizes missing from older records, from Unmanic's log (nearest MB) and the files themselves:
+docker exec unmanic sh -c 'python3 /config/.unmanic/plugins/bitrate_shrink/plugin.py --backfill-sizes /config/.unmanic/logs/unmanic.log* --profile /config/.unmanic/userdata/bitrate_shrink'
+```
+
 #### Development
 
 Requires Python 3.8+. Fully type-annotated, and passes `mypy --strict`:
