@@ -85,6 +85,7 @@ DEFAULTS: Dict[str, Any] = {
     "hw_decode": True,
     "x265_preset": "medium",
     "skip_hardlinked": True,
+    "rename_codec_tag": True,
     "vmaf_probe": True,
     "vmaf_min_mean": 93,
     "vmaf_min_p5": 85,
@@ -135,6 +136,7 @@ class Config:
     hw_decode: bool
     x265_preset: str
     skip_hardlinked: bool
+    rename_codec_tag: bool
     vmaf_probe: bool
     vmaf_min_mean: float
     vmaf_min_p5: float
@@ -167,6 +169,7 @@ class Config:
             hw_decode=_bool(get("hw_decode")),
             x265_preset=str(get("x265_preset")),
             skip_hardlinked=_bool(get("skip_hardlinked")),
+            rename_codec_tag=_bool(get("rename_codec_tag")),
             vmaf_probe=_bool(get("vmaf_probe")),
             vmaf_min_mean=min(max(_num(get("vmaf_min_mean")), 0.0), 100.0),
             vmaf_min_p5=min(max(_num(get("vmaf_min_p5")), 0.0), 100.0),
@@ -254,6 +257,7 @@ try:
                 },
                 "hw_decode": {"label": "Decode on the GPU too (NVDEC, falls back to CPU when unsupported)"},
                 "skip_hardlinked": {"label": "Skip files with more than one hardlink (still seeding): converting them is safe, but uses extra space until the torrent is removed"},
+                "rename_codec_tag": {"label": "Rename the file's video codec tag (x264, H.264, AVC, XviD, ...) to the new codec, and its sidecar files (subtitles, .nfo, thumbnails) with it"},
                 "x265_preset": {
                     "label": "libx265 preset",
                     "input_type": "select",
@@ -942,7 +946,7 @@ def on_postprocessor_file_movement(data: RunnerData, **kwargs: Any) -> RunnerDat
         return data
 
     linked = hardlink_reason(source, cfg)
-    if linked:  # last line of defence: never write over data a torrent client shares
+    if linked:  # it may have been linked again since the worker ran
         logger.warning("Keeping original '%s': %s", source, linked)
         data["run_default_file_copy"] = False
         data["copy_file"] = False
@@ -957,9 +961,74 @@ def on_postprocessor_file_movement(data: RunnerData, **kwargs: Any) -> RunnerDat
         data["copy_file"] = False
         data["remove_source_file"] = False
         _remember_rejected(source, old_size)
-    else:
-        logger.info("Replacing '%s': %.0f MB -> %.0f MB", source, old_size / 1e6, new_size / 1e6)
+        return data
+
+    logger.info("Replacing '%s': %.0f MB -> %.0f MB", source, old_size / 1e6, new_size / 1e6)
+    destination: str = data.get("file_out") or source
+    renamed = renamed_path(destination, cfg.encoder) if cfg.rename_codec_tag else None
+    if renamed and not os.path.exists(renamed):
+        # Copy the new file to its new name ourselves, skip Unmanic's own copy to the
+        # old name, and let Unmanic remove the original (only this link of it).
+        logger.info("Renaming '%s' -> '%s'", os.path.basename(destination), os.path.basename(renamed))
+        data["copy_file"] = True
+        data["file_out"] = renamed
+        data["run_default_file_copy"] = False
+        data["remove_source_file"] = True
+        for old, new in sidecar_renames(source, renamed):
+            try:
+                os.rename(old, new)
+            except OSError as e:
+                logger.warning("Could not rename '%s': %s", old, e)
     return data
+
+
+# --------------------------------------------------------------------------
+# Renaming: the codec tag in the file name follows the new codec
+# --------------------------------------------------------------------------
+# A video codec tag as release names write it, standing alone between separators.
+CODEC_TAG = re.compile(r"(?<![A-Za-z0-9])(?:[xh]\.?26[45]|hevc|avc|xvid|divx|mpeg-?2|vc-?1)(?![A-Za-z0-9])",
+                       re.IGNORECASE)
+
+
+def codec_tag(encoder: Encoder) -> str:
+    """The tag Sonarr's {MediaInfo VideoCodec} would write for our output: x265 for
+    libx265 (its encoder name is in the stream), h265 for anything else such as NVENC."""
+    return "x265" if encoder == "libx265" else "h265"
+
+
+def renamed_path(path: str, encoder: Encoder) -> Optional[str]:
+    """The path with every video codec tag in the file name replaced by the new
+    codec's, or None if the name has no codec tag (nothing is invented) or is
+    already right."""
+    folder, name = os.path.split(path)
+    stem, ext = os.path.splitext(name)
+    new_stem = CODEC_TAG.sub(codec_tag(encoder), stem)
+    if new_stem == stem:
+        return None
+    return os.path.join(folder, new_stem + ext)
+
+
+def sidecar_renames(source: str, renamed: str) -> List[Tuple[str, str]]:
+    """Files next to the original that belong to it ('<stem>.en.srt', '<stem>.nfo',
+    '<stem>-thumb.jpg'), paired with their names after the rename."""
+    folder = os.path.dirname(source)
+    old_stem = os.path.splitext(os.path.basename(source))[0]
+    new_stem = os.path.splitext(os.path.basename(renamed))[0]
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return []
+    pairs: List[Tuple[str, str]] = []
+    for name in names:
+        rest = name[len(old_stem):]
+        if not name.startswith(old_stem) or not rest[:1] in (".", "-") or name == os.path.basename(source):
+            continue
+        if os.path.splitext(name)[1].lower() in VIDEO_EXTENSIONS:
+            continue  # another video (e.g. a '-sample.mkv') is not a sidecar
+        new = os.path.join(folder, new_stem + rest)
+        if not os.path.exists(new):
+            pairs.append((os.path.join(folder, name), new))
+    return pairs
 
 
 # --------------------------------------------------------------------------
