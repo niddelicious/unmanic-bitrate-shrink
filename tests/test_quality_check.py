@@ -205,6 +205,15 @@ class SeriesTest(unittest.TestCase):
         self.assertEqual(qc.encoded_at_kbps(raw(None)), 0)
         self.assertEqual(qc.encoded_at_kbps(None), 0)
 
+    def test_capped_retry(self) -> None:
+        self.assertEqual(qc.capped_retry_kbps(3125, 2500, 3000), 3000)
+        self.assertEqual(qc.capped_retry_kbps(2500, 2000, 3000), 2500)  # under the ceiling: unchanged
+        self.assertEqual(qc.capped_retry_kbps(3750, 3000, 3000), 0)     # no room left
+        self.assertEqual(qc.capped_retry_kbps(3125, 2500, 0), 3125)     # unknown ceiling (old files)
+        self.assertEqual(qc.capped_retry_kbps(0, 2500, 3000), 0)
+        self.assertEqual(qc.ceiling_kbps({"format": {"tags": {"BITRATE_SHRINK": '{"max_kbps":3000}'}}}), 3000)
+        self.assertEqual(qc.ceiling_kbps({"format": {"tags": {"BITRATE_SHRINK": '{"kbps":2500}'}}}), 0)
+
     def test_no_retry_when_it_would_not_save_enough(self) -> None:
         self.assertEqual(qc.retry_kbps(2000, 3000, config()), 0)  # 2500 > 80% of 3000
         self.assertEqual(qc.retry_kbps(2000, 0, config()), 0)
@@ -301,6 +310,23 @@ class RaisePresetTest(unittest.TestCase):
         self.assertEqual([p["kbps"] for p in presets], [1625, 2000])
         self.assertEqual(len(presets), 2)  # nothing added or removed
         self.assertIn("raised_by_quality_check", presets[0])
+
+    def test_raises_the_live_preset_not_one_from_an_older_vmaf_bar(self) -> None:
+        write_presets(self.path, [{"source_kbps": 8949, "kbps": 3272, "min_mean": 93},
+                                  {"source_kbps": 9100, "kbps": 2000, "min_mean": 92}])
+        # 8949 is closer to this source, but it was made with the old bar of 93
+        self.assertEqual(qc.raise_preset(self.path, GROUP, 8950, 2500, 10, min_mean=92, used_kbps=2000), 2000)
+        self.assertEqual([p["kbps"] for p in read_presets(self.path)], [3272, 2500])
+
+    def test_prefers_the_preset_the_file_was_encoded_at(self) -> None:
+        write_presets(self.path, [{"source_kbps": 8000, "kbps": 1600}, {"source_kbps": 8300, "kbps": 2000}])
+        self.assertEqual(qc.raise_preset(self.path, GROUP, 8000, 2500, 10, used_kbps=2000), 2000)
+        self.assertEqual([p["kbps"] for p in read_presets(self.path)], [1600, 2500])
+
+    def test_falls_back_to_the_closest_without_a_match(self) -> None:
+        write_presets(self.path, [{"source_kbps": 8000, "kbps": 1600, "min_mean": 93},
+                                  {"source_kbps": 8600, "kbps": 2000, "min_mean": 93}])
+        self.assertEqual(qc.raise_preset(self.path, GROUP, 8050, 2500, 10, min_mean=92, used_kbps=1800), 1600)
 
     def test_never_lowers_or_touches_skips(self) -> None:
         write_presets(self.path, [{"source_kbps": 3500, "kbps": 2000}, {"source_kbps": 8000, "kbps": 0}])
@@ -517,6 +543,26 @@ class RunnerTest(unittest.TestCase):
                 self.scores = [[85.0] * 100]
                 out = qc.on_worker_process(self._data(self.encoded))
                 self.assertIn("3272k", out["exec_command"])
+
+    def test_retry_is_held_to_bitrate_shrinks_ceiling(self) -> None:
+        write_presets(self.presets, [{"source_kbps": 6100, "kbps": 2500}])
+        self.encoded_kbps = 2617
+        self.encoded_tags = {"BITRATE_SHRINK": '{"kbps":2500,"max_kbps":3000}'}
+        self.scores = [[85.0] * 100]
+        out = qc.on_worker_process(self._data(self.encoded))
+        self.assertIn("3000k", out["exec_command"])
+        self.assertNotIn("3125k", out["exec_command"])
+        self.assertEqual([p["kbps"] for p in read_presets(self.presets)], [3000])
+
+    def test_fail_at_the_ceiling_keeps_the_original(self) -> None:
+        write_presets(self.presets, [{"source_kbps": 6100, "kbps": 3000}])
+        self.encoded_kbps = 3100
+        self.encoded_tags = {"BITRATE_SHRINK": '{"kbps":3000,"max_kbps":3000}'}
+        self.scores = [[85.0] * 100]
+        out = qc.on_worker_process(self._data(self.encoded))
+        self.assertEqual(out["file_in"], self.original)
+        self.assertFalse(out["repeat"])
+        self.assertEqual([p["kbps"] for p in read_presets(self.presets)], [3000])  # not raised
 
     def test_retry_pass_keeps_the_retry(self) -> None:
         self.scores = [[85.0] * 100, [96.0] * 100]

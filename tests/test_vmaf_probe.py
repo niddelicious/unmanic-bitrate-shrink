@@ -59,6 +59,16 @@ class LadderTest(unittest.TestCase):
     def test_nothing_left_for_a_lean_source(self) -> None:
         self.assertEqual(bs.ladder(config(), video(1000), 2000), [])
 
+    def test_ceiling_is_150_percent_of_target_by_default(self) -> None:
+        self.assertEqual(config().ceiling_for(2000), 3000)
+        self.assertEqual(config().ceiling_for(1200), 1800)
+        self.assertEqual(config(max_percent_of_target=50).ceiling_for(2000), 2000)  # never below the target
+
+    def test_rungs_above_the_ceiling_are_dropped(self) -> None:
+        cfg = config(probe_ladder="50,100,150,200", max_percent_of_target=150)
+        self.assertEqual(bs.ladder(cfg, video(20000), 2000), [1000, 2000, 3000])
+        self.assertNotIn(4000, bs.ladder(cfg, video(20000), 2000))
+
 
 class SearchTest(unittest.TestCase):
     RUNGS = [1000, 1300, 1600, 2000, 2500]
@@ -278,6 +288,23 @@ class ChooseBitrateTest(unittest.TestCase):
         self.probed.clear()
         self.assertEqual(self._choose(info=video(5800)).kbps, 1300)  # the first one still holds
         self.assertEqual(self.probed, [])
+
+    def test_a_preset_above_the_ceiling_is_capped(self) -> None:
+        # The Daily Show's preset was raised to 3272 by Quality Check <= 0.2.3.
+        memory = bs.Memory(os.path.join(self.tmp.name, bs.MEMORY_FILE))
+        cfg = config()
+        group = bs.release_group(EPISODE, video(6000), cfg)
+        memory.add(group, 6000, 3272, cfg, 2000, None)
+        choice = self._choose()
+        self.assertEqual(choice.kbps, 3000)
+        self.assertIn("ceiling", choice.reason)
+        self.assertEqual(self.probed, [])
+
+    def test_a_preset_under_the_ceiling_is_used_as_is(self) -> None:
+        memory = bs.Memory(os.path.join(self.tmp.name, bs.MEMORY_FILE))
+        cfg = config()
+        memory.add(bs.release_group(EPISODE, video(6000), cfg), 6000, 2500, cfg, 2000, None)
+        self.assertEqual(self._choose().kbps, 2500)
 
     def test_probe_off_uses_the_target(self) -> None:
         self.assertEqual(self._choose(config(vmaf_probe=False)).kbps, 2000)

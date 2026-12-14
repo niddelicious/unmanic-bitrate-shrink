@@ -581,11 +581,15 @@ def presets_path(base: str) -> str:
     return os.path.join(os.path.dirname(base.rstrip(os.sep)), "bitrate_shrink", "bitrate_presets.json")
 
 
-def raise_preset(path: str, group: str, source_kbps: float, kbps: int, tolerance_percent: float) -> Optional[int]:
+def raise_preset(path: str, group: str, source_kbps: float, kbps: int, tolerance_percent: float,
+                 min_mean: Optional[float] = None, used_kbps: int = 0) -> Optional[int]:
     """Raise Bitrate Shrink's preset for this release to `kbps`, so its next episodes
     are encoded at the bitrate that is known to be needed. Returns the preset's old
     bitrate, or None if there is no matching preset (e.g. Bitrate Shrink's probe is off)
-    or it is already at least that high. Other presets are left alone."""
+    or it is already at least that high. Other presets are left alone.
+    A release can have presets from an earlier VMAF bar next to the live one, so among
+    those within tolerance the one made with `min_mean`, then the one at `used_kbps`
+    (what this file was encoded at), is preferred over merely the closest."""
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -594,18 +598,20 @@ def raise_preset(path: str, group: str, source_kbps: float, kbps: int, tolerance
     presets = data.get(group) if isinstance(data, dict) else None
     if not isinstance(presets, list):
         return None
-    anchors = [int(_num(p.get("source_kbps"))) for p in presets if isinstance(p, dict)]
-    anchor = closest_anchor(anchors, source_kbps, tolerance_percent)
-    if anchor is None:
+    near = [p for p in presets if isinstance(p, dict) and _num(p.get("source_kbps")) > 0
+            and abs(source_kbps - _num(p.get("source_kbps"))) <= _num(p.get("source_kbps")) * tolerance_percent / 100]
+    if min_mean is not None and any(_num(p.get("min_mean")) == min_mean for p in near):
+        near = [p for p in near if _num(p.get("min_mean")) == min_mean]
+    if used_kbps > 0 and any(int(_num(p.get("kbps"))) == used_kbps for p in near):
+        near = [p for p in near if int(_num(p.get("kbps"))) == used_kbps]
+    preset = min(near, key=lambda p: abs(source_kbps - _num(p.get("source_kbps"))), default=None)
+    if preset is None:
         return None
-    for preset in presets:
-        if isinstance(preset, dict) and int(_num(preset.get("source_kbps"))) == anchor:
-            old = int(_num(preset.get("kbps")))
-            if old <= 0 or old >= kbps:
-                return None
-            preset["kbps"] = kbps
-            preset["raised_by_quality_check"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-            break
+    old = int(_num(preset.get("kbps")))
+    if old <= 0 or old >= kbps:
+        return None
+    preset["kbps"] = kbps
+    preset["raised_by_quality_check"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1, sort_keys=True)
@@ -640,10 +646,7 @@ def plan_check(entry: Optional[SeriesEntry], cfg: Config) -> Plan:
     return Plan("skip", f"trusted release, next spot check in {cfg.spot_check_every - entry.since_check - 1} episode(s)")
 
 
-def encoded_at_kbps(raw: Optional[JsonDict]) -> int:
-    """The bitrate the encoding plugin asked for, from its BITRATE_SHRINK tag, or 0.
-    NVENC's VBR lands above it (2500 kbps asked came out at ~2620), so the retry is
-    based on this, not on the measured bitrate."""
+def _tag_kbps(raw: Optional[JsonDict], field: str) -> int:
     tags = ((raw or {}).get("format") or {}).get("tags") or {}
     for key, value in tags.items() if isinstance(tags, dict) else []:
         if str(key).upper() == "BITRATE_SHRINK":
@@ -651,9 +654,30 @@ def encoded_at_kbps(raw: Optional[JsonDict]) -> int:
                 parsed = json.loads(str(value))
             except ValueError:
                 return 0
-            kbps = parsed.get("kbps") if isinstance(parsed, dict) else None
+            kbps = parsed.get(field) if isinstance(parsed, dict) else None
             return int(kbps) if isinstance(kbps, (int, float)) and not isinstance(kbps, bool) and kbps > 0 else 0
     return 0
+
+
+def encoded_at_kbps(raw: Optional[JsonDict]) -> int:
+    """The bitrate the encoding plugin asked for, from its BITRATE_SHRINK tag, or 0.
+    NVENC's VBR lands above it (2500 kbps asked came out at ~2620), so the retry is
+    based on this, not on the measured bitrate."""
+    return _tag_kbps(raw, "kbps")
+
+
+def ceiling_kbps(raw: Optional[JsonDict]) -> int:
+    """Bitrate Shrink's absolute ceiling for this file (its tag's max_kbps), or 0 if unknown."""
+    return _tag_kbps(raw, "max_kbps")
+
+
+def capped_retry_kbps(retry: int, asked_kbps: int, ceiling: int) -> int:
+    """The retry bitrate held to the ceiling; 0 if the ceiling leaves no room above
+    what was already tried."""
+    if retry <= 0 or ceiling <= 0:
+        return retry
+    capped = min(retry, ceiling)
+    return capped if capped > asked_kbps else 0
 
 
 def retry_kbps(encoded_kbps: float, source_kbps: float, cfg: Config) -> int:
@@ -906,7 +930,8 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
             return data
         _log(log, f"measuring ({plan.reason})")
         return _check(data, cfg, history, key, original, file_in, source, encoded_kbps, directory, log,
-                      stage="first", raised_kbps=0, asked_kbps=encoded_at_kbps(encoded_raw))
+                      stage="first", raised_kbps=0, asked_kbps=encoded_at_kbps(encoded_raw),
+                      ceiling=ceiling_kbps(encoded_raw))
 
     # Second pass: this plugin re-encoded the file at a higher bitrate (the retry).
     return _check(data, cfg, history, key, original, file_in, source, encoded_kbps, directory, log,
@@ -922,7 +947,7 @@ def _reencode(data: RunnerData, original: str, cfg: Config, kbps: int) -> Runner
 
 def _check(data: RunnerData, cfg: Config, history: History, key: str, original: str, file_in: str,
            source: MediaInfo, encoded_kbps: int, directory: str, log: List[str],
-           stage: str, raised_kbps: int, asked_kbps: int = 0) -> RunnerData:
+           stage: str, raised_kbps: int, asked_kbps: int = 0, ceiling: int = 0) -> RunnerData:
     ffmpeg = find_ffmpeg(cfg, profile_dir(), log)
     if ffmpeg is None:
         # Without libvmaf nothing can be judged; don't block the encoding plugin.
@@ -944,9 +969,14 @@ def _check(data: RunnerData, cfg: Config, history: History, key: str, original: 
     if not kbps:
         return _keep_original(data, directory, original, log,
                               f"a higher bitrate would save less than {cfg.min_saving_percent:g}%")
+    kbps = capped_retry_kbps(kbps, asked_kbps, ceiling)
+    if not kbps:
+        return _keep_original(data, directory, original, log,
+                              f"already at Bitrate Shrink's {ceiling} kbps ceiling")
     _log(log, f"retrying once at {kbps} kbps")
     group = key.rsplit("|", 1)[0]
-    old = raise_preset(presets_path(profile_dir()), group, source.video_bps / 1000, kbps, cfg.preset_tolerance_percent)
+    old = raise_preset(presets_path(profile_dir()), group, source.video_bps / 1000, kbps, cfg.preset_tolerance_percent,
+                       min_mean=cfg.min_vmaf_mean, used_kbps=asked_kbps)
     if old is not None:
         _log(log, f"raised Bitrate Shrink's preset for '{group}' from {old} to {kbps} kbps for the next episodes")
     write_state(directory, TaskState("retry", kbps, True))

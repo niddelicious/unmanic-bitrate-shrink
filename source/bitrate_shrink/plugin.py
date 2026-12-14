@@ -104,6 +104,7 @@ DEFAULTS: Dict[str, Any] = {
     "probe_seconds": 10,
     "probe_ladder": "50,65,80,100,125",
     "preset_tolerance_percent": 10,
+    "max_percent_of_target": 150,
     "vmaf_threads": 0,
     "vmaf_ffmpeg_path": "",
     "download_ffmpeg": True,
@@ -155,6 +156,7 @@ class Config:
     probe_seconds: float
     probe_ladder: Tuple[int, ...]
     preset_tolerance_percent: float
+    max_percent_of_target: float
     vmaf_threads: int
     vmaf_ffmpeg_path: str
     download_ffmpeg: bool
@@ -188,6 +190,7 @@ class Config:
             probe_seconds=max(_num(get("probe_seconds")), 1.0),
             probe_ladder=parse_ladder(get("probe_ladder")),
             preset_tolerance_percent=min(max(_num(get("preset_tolerance_percent")), 0.0), 100.0),
+            max_percent_of_target=max(_num(get("max_percent_of_target")), 100.0),
             vmaf_threads=max(int(_num(get("vmaf_threads"))), 0),
             vmaf_ffmpeg_path=str(raw.get("vmaf_ffmpeg_path") or "").strip(),
             download_ffmpeg=_bool(get("download_ffmpeg")),
@@ -196,6 +199,11 @@ class Config:
 
     def target_for(self, tier: Tier) -> int:
         return {"720": self.target_kbps_720, "1080": self.target_kbps_1080, "4k": self.target_kbps_4k}[tier]
+
+    def ceiling_for(self, target_kbps: int) -> int:
+        """The absolute most a file of this tier is ever encoded at (3000 kbps for 1080p
+        by default), whatever a preset or Quality Check says."""
+        return int(target_kbps * self.max_percent_of_target / 100)
 
 
 @dataclass(frozen=True)
@@ -281,6 +289,7 @@ try:
                 "probe_samples": {"label": "VMAF probe: samples per file"},
                 "probe_seconds": {"label": "VMAF probe: length of each sample (seconds)"},
                 "preset_tolerance_percent": {"label": "VMAF probe: reuse a show's preset for sources within this much of its source bitrate (%); further off gets a new probe and preset"},
+                "max_percent_of_target": {"label": "Ceiling: never encode above this % of the tier target (150% = 3000 kbps for 1080p); Quality Check can't raise past it either"},
                 "probe_ladder": {"label": "VMAF probe: bitrates to try, as % of the tier target (comma-separated)"},
                 "vmaf_threads": {"label": "VMAF probe: CPU threads (0 = all)"},
                 "vmaf_ffmpeg_path": {"label": "VMAF probe: ffmpeg with libvmaf (empty = find or download one)"},
@@ -868,7 +877,7 @@ def parse_vmaf_log(text: str) -> List[float]:
 def ladder(cfg: Config, info: VideoInfo, target_kbps: int) -> List[int]:
     """Bitrates to try, ascending: the ladder's percentages of the tier target,
     keeping only those that still save `min_saving_percent` on the video stream."""
-    cap = info.video_bps / 1000 * (1 - cfg.min_saving_percent / 100)
+    cap = min(info.video_bps / 1000 * (1 - cfg.min_saving_percent / 100), cfg.ceiling_for(target_kbps))
     rungs = sorted({int(round(target_kbps * pct / 100)) for pct in cfg.probe_ladder})
     return [k for k in rungs if 0 < k <= cap]
 
@@ -1165,6 +1174,9 @@ def choose_bitrate(path: str, info: VideoInfo, cfg: Config, target_kbps: int, wo
     if known is not None:
         memory.used(group, known)
         what = f"preset for '{group}' at ~{known.source_kbps} kbps source (this one {source_kbps})"
+        ceiling = cfg.ceiling_for(target_kbps)
+        if known.kbps > ceiling:
+            return Choice(ceiling, f"{what}: {known.kbps} kbps capped at the {ceiling} kbps ceiling")
         if known.kbps:
             return Choice(known.kbps, what)
         return Choice(0, f"{what}: no bitrate on the ladder passed VMAF")
@@ -1269,7 +1281,7 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
 
     data["file_out"] = os.path.splitext(data["file_out"])[0] + output_extension(original_path)
     tag = json.dumps({"plugin": f"bitrate_shrink {plugin_version()}", "kbps": choice.kbps,
-                      "encoder": cfg.encoder, "source_kbps": int(info.video_bps / 1000),
+                      "max_kbps": cfg.ceiling_for(decision.target_kbps), "encoder": cfg.encoder, "source_kbps": int(info.video_bps / 1000),
                       "group": release_group(original_path, info, cfg), "why": choice.reason},
                      separators=(",", ":"))
     data["exec_command"] = build_command(file_in, data["file_out"], cfg, choice.kbps, tag)
