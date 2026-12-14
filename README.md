@@ -101,12 +101,15 @@ Width counts as well as height, so cropped widescreen (e.g. 1920x800) uses the 1
    else becomes MKV.
 5. **Post-processor:** the original is replaced only if the new file is at least 20% smaller. Otherwise the original
    stays, and the file is remembered (`rejected.json`) so it is not queued again unless its size changes.
-6. **Rename** (`rename_codec_tag`, on by default): when the original is replaced, every video codec tag in the file name
-   (`x264`, `H.264`, `AVC`, `HEVC`, `XviD`, `DivX`, `MPEG-2`, `VC-1`, standing alone between separators) becomes the new
-   codec's, in Sonarr's `{MediaInfo VideoCodec}` style: `h265` for NVENC, `x265` for libx265. Sidecar files sharing the
-   name (`<name>.en.srt`, `<name>.nfo`, `<name>-thumb.jpg`) follow. A name without a codec tag is left alone, and an
-   existing file is never overwritten. The plugin copies the new file to the new name, and Unmanic removes the
-   original (only the library's link if it is hardlinked). Sonarr sees the change at its next rescan of the show.
+6. **Rename** (`rename_codec_tag`, on by default): when the original is replaced, the file is renamed to show and
+   episode, then resolution and codec, and the release tags (source, audio, REPACK, group, ...) are dropped:
+   `Show.S01E02.1080p.WEB.H264-GRP.mkv` becomes `Show.S01E02.1080p.h265.mkv`. The episode is `S01E02` (or
+   `S01E02E03`), `1x02` or an air date; a Sonarr-style ` - Title` after it is kept. The resolution is the new file's,
+   and the codec is written in Sonarr's `{MediaInfo VideoCodec}` style: `h265` for NVENC, `x265` for libx265. A name
+   with no episode only has its codec tag swapped. Sidecar files sharing the name (`<name>.en.srt`, `<name>.nfo`,
+   `<name>-thumb.jpg`) follow, and an existing file is never overwritten. The plugin copies the new file to the new
+   name, and Unmanic removes the original (only the library's link if it is hardlinked). Sonarr sees the change at
+   its next rescan of the show.
 
 Files shorter than 60 seconds (samples, extras) are ignored. Every threshold is configurable in the plugin settings.
 

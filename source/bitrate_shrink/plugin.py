@@ -257,7 +257,7 @@ try:
                 },
                 "hw_decode": {"label": "Decode on the GPU too (NVDEC, falls back to CPU when unsupported)"},
                 "skip_hardlinked": {"label": "Skip files with more than one hardlink (still seeding): converting them is safe, but uses extra space until the torrent is removed"},
-                "rename_codec_tag": {"label": "Rename the file's video codec tag (x264, H.264, AVC, XviD, ...) to the new codec, and its sidecar files (subtitles, .nfo, thumbnails) with it"},
+                "rename_codec_tag": {"label": "Rename the converted file to show, episode, resolution and codec (release tags dropped), and its sidecar files (subtitles, .nfo, thumbnails) with it"},
                 "x265_preset": {
                     "label": "libx265 preset",
                     "input_type": "select",
@@ -972,7 +972,11 @@ def on_postprocessor_file_movement(data: RunnerData, **kwargs: Any) -> RunnerDat
 
     logger.info("Replacing '%s': %.0f MB -> %.0f MB", source, old_size / 1e6, new_size / 1e6)
     destination: str = data.get("file_out") or source
-    renamed = renamed_path(destination, cfg.encoder) if cfg.rename_codec_tag else None
+    renamed = None
+    if cfg.rename_codec_tag:
+        new_info = analyse(probe(new_file))
+        resolution = resolution_label(new_info.width, new_info.height) if new_info else None
+        renamed = simple_name(destination, cfg.encoder, resolution)
     if renamed and not os.path.exists(renamed):
         # Copy the new file to its new name ourselves, skip Unmanic's own copy to the
         # old name, and let Unmanic remove the original (only this link of it).
@@ -990,7 +994,7 @@ def on_postprocessor_file_movement(data: RunnerData, **kwargs: Any) -> RunnerDat
 
 
 # --------------------------------------------------------------------------
-# Renaming: the codec tag in the file name follows the new codec
+# Renaming: show, episode, resolution and the new codec
 # --------------------------------------------------------------------------
 # A video codec tag as release names write it, standing alone between separators.
 CODEC_TAG = re.compile(r"(?<![A-Za-z0-9])(?:[xh]\.?26[45]|hevc|avc|xvid|divx|mpeg-?2|vc-?1)(?![A-Za-z0-9])",
@@ -1013,6 +1017,53 @@ def renamed_path(path: str, encoder: Encoder) -> Optional[str]:
     if new_stem == stem:
         return None
     return os.path.join(folder, new_stem + ext)
+
+
+# The episode in a file name: S01E02 (or S01E02-E03), 1x02, or an air date.
+EPISODE = re.compile(r"(?<![A-Za-z0-9])(?:S\d{1,3}[ ._-]?E\d{1,4}(?:[ ._-]?E\d{1,4})*|\d{1,2}x\d{2,3}"
+                     r"|(?:19|20)\d{2}[ ._-]\d{2}[ ._-]\d{2})(?![A-Za-z0-9])", re.IGNORECASE)
+RESOLUTION = re.compile(r"(?<![A-Za-z0-9])(\d{3,4})[pi](?![A-Za-z0-9])", re.IGNORECASE)
+
+
+def resolution_label(width: int, height: int) -> str:
+    """'2160p', '1080p', '720p', '576p' or '480p' for a frame size. Width counts too,
+    so cropped widescreen (1920x800) is still 1080p."""
+    if width > 1920 or height > 1080:
+        return "2160p"
+    if width > 1280 or height > 720:
+        return "1080p"
+    if width > 1024 or height > 576:
+        return "720p"
+    if height > 480:
+        return "576p"
+    return "480p"
+
+
+def simple_name(path: str, encoder: Encoder, resolution: Optional[str]) -> Optional[str]:
+    """The file's new name: show and episode (and a Sonarr-style ' - Title'), then
+    resolution and codec; release, source, audio and group tags are dropped.
+    'Show.S01E02.1080p.WEB.H264-GRP.mkv' -> 'Show.S01E02.1080p.h265.mkv'.
+
+    `resolution` is the new file's; when unknown it is taken from the old name, or
+    left out. A name without an episode only gets its codec tag swapped
+    (`renamed_path`). None when the name is already right."""
+    folder, name = os.path.split(path)
+    stem, ext = os.path.splitext(name)
+    match = EPISODE.search(stem)
+    if not match:
+        return renamed_path(path, encoder)
+    keep = stem[:match.end()]
+    rest = stem[match.end():]
+    if rest.startswith(" - ") and "[" in rest:  # Sonarr: 'Show - S01E02 - Title [WEBDL-1080p][x264]'
+        title = rest[:rest.index("[")].rstrip(" -")
+        keep += title
+    sep = "." if " " not in keep and "." in keep else " "
+    if resolution is None:
+        found = RESOLUTION.search(stem[match.end():])
+        resolution = f"{found.group(1)}p" if found else None
+    parts = [keep.rstrip(" ._-")] + ([resolution] if resolution else []) + [codec_tag(encoder)]
+    new_name = sep.join(parts) + ext
+    return None if new_name == name else os.path.join(folder, new_name)
 
 
 def sidecar_renames(source: str, renamed: str) -> List[Tuple[str, str]]:

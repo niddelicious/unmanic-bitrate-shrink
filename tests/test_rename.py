@@ -42,6 +42,44 @@ class RenamedPathTest(unittest.TestCase):
         self.assertEqual(bs.renamed_path("/tv/x264 Show/a x264.mkv", "hevc_nvenc"), "/tv/x264 Show/a h265.mkv")
 
 
+class SimpleNameTest(unittest.TestCase):
+    def test_release_tags_are_dropped(self) -> None:
+        cases = {
+            "Last Week Tonight with John Oliver S13E21 REPACK 1080p WEB-DL DD2 0 x265-POOTLED.mkv":
+                "Last Week Tonight with John Oliver S13E21 1080p h265.mkv",
+            "Show.S01E02.1080p.WEB.H264-GRP.mkv": "Show.S01E02.1080p.h265.mkv",
+            "Show.S01E02E03.720p.HDTV.x264-GRP.mkv": "Show.S01E02E03.1080p.h265.mkv",
+            "Show - S01E02 - Pilot [WEBDL-1080p][EAC3 5.1][x264]-GRP.mkv": "Show - S01E02 - Pilot 1080p h265.mkv",
+            "The Daily Show 2026-12-11 Guest Name 1080p WEB h264-GRP.mkv": "The Daily Show 2026-12-11 1080p h265.mkv",
+            "show 3x07 xvid.avi": "show 3x07 1080p h265.avi",
+        }
+        for old, new in cases.items():
+            self.assertEqual(bs.simple_name(f"/tv/S/{old}", "hevc_nvenc", "1080p"), f"/tv/S/{new}", old)
+
+    def test_resolution_from_the_old_name_when_unknown(self) -> None:
+        self.assertEqual(bs.simple_name("/tv/Show.S01E02.720p.WEB.H264-GRP.mkv", "libx265", None),
+                         "/tv/Show.S01E02.720p.x265.mkv")
+        self.assertEqual(bs.simple_name("/tv/Show S01E02 WEB H264.mkv", "hevc_nvenc", None), "/tv/Show S01E02 h265.mkv")
+
+    def test_already_simple_is_left_alone(self) -> None:
+        self.assertIsNone(bs.simple_name("/tv/Show S01E02 1080p h265.mkv", "hevc_nvenc", "1080p"))
+
+    def test_no_episode_only_swaps_the_codec_tag(self) -> None:
+        self.assertEqual(bs.simple_name("/movies/Film.2019.1080p.x264-GRP.mkv", "hevc_nvenc", "1080p"),
+                         "/movies/Film.2019.1080p.h265-GRP.mkv")
+        self.assertIsNone(bs.simple_name("/tv/Some Special.mkv", "hevc_nvenc", "1080p"))
+
+    def test_episode_like_words_are_not_episodes(self) -> None:
+        self.assertIsNone(bs.EPISODE.search("Mission S01Exit 1x2 2026-1-1"))
+
+    def test_resolution_labels(self) -> None:
+        self.assertEqual(bs.resolution_label(3840, 2160), "2160p")
+        self.assertEqual(bs.resolution_label(1920, 800), "1080p")
+        self.assertEqual(bs.resolution_label(1280, 720), "720p")
+        self.assertEqual(bs.resolution_label(720, 576), "576p")
+        self.assertEqual(bs.resolution_label(640, 480), "480p")
+
+
 class SidecarTest(unittest.TestCase):
     def test_pairs_sidecars_only(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -99,10 +137,10 @@ class PostprocessorRenameTest(unittest.TestCase):
     def test_saving_file_is_copied_to_the_new_name(self) -> None:
         out = self._run()
         self.assertTrue(out["copy_file"])
-        self.assertEqual(out["file_out"], os.path.join(self.dir, "Show - S01E01 [h265].mkv"))
+        self.assertEqual(out["file_out"], os.path.join(self.dir, "Show - S01E01 h265.mkv"))
         self.assertFalse(out["run_default_file_copy"])
         self.assertTrue(out["remove_source_file"])
-        self.assertIn("Show - S01E01 [h265].en.srt", self._files())
+        self.assertIn("Show - S01E01 h265.en.srt", self._files())
 
     def test_kept_original_is_not_renamed(self) -> None:
         out = self._run(cache_size=950)  # saves only 5%
@@ -117,7 +155,7 @@ class PostprocessorRenameTest(unittest.TestCase):
         self.assertIn("Show - S01E01 [x264].en.srt", self._files())
 
     def test_existing_target_is_never_overwritten(self) -> None:
-        open(os.path.join(self.dir, "Show - S01E01 [h265].mkv"), "w").close()
+        open(os.path.join(self.dir, "Show - S01E01 h265.mkv"), "w").close()
         out = self._run()
         self.assertFalse(out["copy_file"])
         self.assertTrue(out["run_default_file_copy"])
