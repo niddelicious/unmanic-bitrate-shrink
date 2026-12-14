@@ -192,6 +192,19 @@ class SeriesTest(unittest.TestCase):
         self.assertEqual(qc.retry_kbps(2000, 6000, config()), 2500)
         self.assertEqual(qc.retry_kbps(2000, 6000, config(retry_step_percent=50)), 3000)
 
+    def test_asked_bitrate_from_the_tag(self) -> None:
+        def raw(tags: Optional[Dict[str, str]]) -> Dict[str, Any]:
+            return {"format": {"tags": tags} if tags is not None else {}}
+        self.assertEqual(qc.encoded_at_kbps(raw({"BITRATE_SHRINK": '{"kbps":2500}'})), 2500)
+        self.assertEqual(qc.encoded_at_kbps(raw({"bitrate_shrink": '{"kbps":2500.0}'})), 2500)
+        self.assertEqual(qc.encoded_at_kbps(raw({"BITRATE_SHRINK": '{"kbps":true}'})), 0)
+        self.assertEqual(qc.encoded_at_kbps(raw({"BITRATE_SHRINK": '{"kbps":-1}'})), 0)
+        self.assertEqual(qc.encoded_at_kbps(raw({"BITRATE_SHRINK": '["2500"]'})), 0)
+        self.assertEqual(qc.encoded_at_kbps(raw({"BITRATE_SHRINK": "old"})), 0)
+        self.assertEqual(qc.encoded_at_kbps(raw({"TITLE": "x"})), 0)
+        self.assertEqual(qc.encoded_at_kbps(raw(None)), 0)
+        self.assertEqual(qc.encoded_at_kbps(None), 0)
+
     def test_no_retry_when_it_would_not_save_enough(self) -> None:
         self.assertEqual(qc.retry_kbps(2000, 3000, config()), 0)  # 2500 > 80% of 3000
         self.assertEqual(qc.retry_kbps(2000, 0, config()), 0)
@@ -419,6 +432,8 @@ class RunnerTest(unittest.TestCase):
         self.original = os.path.join(self.tmp.name, "Show", "Season 01", "ep1.mkv")
         self.encoded = os.path.join(self.cache, "ep1-WORKING-1-1.mkv")
         self.scores: List[List[float]] = []
+        self.encoded_kbps = 2000
+        self.encoded_tags: Optional[Dict[str, str]] = None
         self.patches = [
             mock.patch.object(qc, "profile_dir", return_value=os.path.join(self.tmp.name, "quality_check")),
             mock.patch.object(qc, "probe", side_effect=self._probe),
@@ -434,8 +449,11 @@ class RunnerTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def _probe(self, path: str) -> Optional[Dict[str, Any]]:
-        kbps = 6000 if path == self.original else 2000
-        return {"format": {"duration": "2400", "bit_rate": str(kbps * 1000)},
+        kbps = 6000 if path == self.original else self.encoded_kbps
+        fmt: Dict[str, Any] = {"duration": "2400", "bit_rate": str(kbps * 1000)}
+        if path != self.original and self.encoded_tags is not None:
+            fmt["tags"] = self.encoded_tags
+        return {"format": fmt,
                 "streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080,
                              "avg_frame_rate": "24000/1001", "pix_fmt": "yuv420p"}]}
 
@@ -476,6 +494,29 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("2500k", out["exec_command"])
         self.assertIn(self.original, out["exec_command"])  # re-encodes from the original, not the encode
         self.assertEqual(qc.read_state(self.cache), qc.TaskState("retry", 2500, True))
+
+    def test_retry_is_based_on_the_asked_bitrate_not_the_overshoot(self) -> None:
+        # Seen on Obsidian: preset 2500, NVENC came out at 2617, the retry went to 3272 (+31%).
+        write_presets(self.presets, [{"source_kbps": 6100, "kbps": 2500}])
+        self.encoded_kbps = 2617
+        self.encoded_tags = {"BITRATE_SHRINK": '{"plugin":"bitrate_shrink 0.10.0","kbps":2500}'}
+        self.scores = [[85.0] * 100]
+        out = qc.on_worker_process(self._data(self.encoded))
+        self.assertIn("3125k", out["exec_command"])
+        self.assertNotIn("3272k", out["exec_command"])
+        self.assertEqual([p["kbps"] for p in read_presets(self.presets)], [3125])
+
+    def test_retry_falls_back_to_the_measured_bitrate_without_a_usable_tag(self) -> None:
+        self.encoded_kbps = 2617
+        for tags in (None, {"BITRATE_SHRINK": "not json"}, {"BITRATE_SHRINK": '{"kbps": 0}'},
+                     {"TITLE": "x"}):
+            with self.subTest(tags=tags):
+                self.encoded_tags = tags
+                for name in os.listdir(self.cache):  # a fresh task each time
+                    os.remove(os.path.join(self.cache, name))
+                self.scores = [[85.0] * 100]
+                out = qc.on_worker_process(self._data(self.encoded))
+                self.assertIn("3272k", out["exec_command"])
 
     def test_retry_pass_keeps_the_retry(self) -> None:
         self.scores = [[85.0] * 100, [96.0] * 100]

@@ -640,9 +640,26 @@ def plan_check(entry: Optional[SeriesEntry], cfg: Config) -> Plan:
     return Plan("skip", f"trusted release, next spot check in {cfg.spot_check_every - entry.since_check - 1} episode(s)")
 
 
+def encoded_at_kbps(raw: Optional[JsonDict]) -> int:
+    """The bitrate the encoding plugin asked for, from its BITRATE_SHRINK tag, or 0.
+    NVENC's VBR lands above it (2500 kbps asked came out at ~2620), so the retry is
+    based on this, not on the measured bitrate."""
+    tags = ((raw or {}).get("format") or {}).get("tags") or {}
+    for key, value in tags.items() if isinstance(tags, dict) else []:
+        if str(key).upper() == "BITRATE_SHRINK":
+            try:
+                parsed = json.loads(str(value))
+            except ValueError:
+                return 0
+            kbps = parsed.get("kbps") if isinstance(parsed, dict) else None
+            return int(kbps) if isinstance(kbps, (int, float)) and not isinstance(kbps, bool) and kbps > 0 else 0
+    return 0
+
+
 def retry_kbps(encoded_kbps: float, source_kbps: float, cfg: Config) -> int:
     """Higher bitrate for the one retry, or 0 if it would no longer save enough
-    against the original's video bitrate."""
+    against the original's video bitrate. `encoded_kbps` is the bitrate the failed
+    encode was asked for (measured only when that is unknown)."""
     kbps = int(math.ceil(encoded_kbps * (1 + cfg.retry_step_percent / 100)))
     if kbps <= 0 or source_kbps <= 0 or kbps > source_kbps * (1 - cfg.min_saving_percent / 100):
         return 0
@@ -868,7 +885,8 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
         return data
     cfg = load_config(data.get("library_id"))
     source = analyse(probe(original))
-    encoded = analyse(probe(file_in), trust_tags=False)
+    encoded_raw = probe(file_in)
+    encoded = analyse(encoded_raw, trust_tags=False)
     if source is None or encoded is None:
         _log(log, "could not probe the original or the new file, skipping the check")
         return data
@@ -888,7 +906,7 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
             return data
         _log(log, f"measuring ({plan.reason})")
         return _check(data, cfg, history, key, original, file_in, source, encoded_kbps, directory, log,
-                      stage="first", raised_kbps=0)
+                      stage="first", raised_kbps=0, asked_kbps=encoded_at_kbps(encoded_raw))
 
     # Second pass: this plugin re-encoded the file at a higher bitrate (the retry).
     return _check(data, cfg, history, key, original, file_in, source, encoded_kbps, directory, log,
@@ -904,7 +922,7 @@ def _reencode(data: RunnerData, original: str, cfg: Config, kbps: int) -> Runner
 
 def _check(data: RunnerData, cfg: Config, history: History, key: str, original: str, file_in: str,
            source: MediaInfo, encoded_kbps: int, directory: str, log: List[str],
-           stage: str, raised_kbps: int) -> RunnerData:
+           stage: str, raised_kbps: int, asked_kbps: int = 0) -> RunnerData:
     ffmpeg = find_ffmpeg(cfg, profile_dir(), log)
     if ffmpeg is None:
         # Without libvmaf nothing can be judged; don't block the encoding plugin.
@@ -922,7 +940,7 @@ def _check(data: RunnerData, cfg: Config, history: History, key: str, original: 
     if stage == "retry":
         return _keep_original(data, directory, original, log, "the retry at a higher bitrate failed too")
 
-    kbps = retry_kbps(max(encoded_kbps, raised_kbps), source.video_bps / 1000, cfg)
+    kbps = retry_kbps(asked_kbps or raised_kbps or encoded_kbps, source.video_bps / 1000, cfg)
     if not kbps:
         return _keep_original(data, directory, original, log,
                               f"a higher bitrate would save less than {cfg.min_saving_percent:g}%")

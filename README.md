@@ -195,7 +195,7 @@ did. It runs **after** Bitrate Shrink in the Worker and Post-processor flows.
    seeked on its own, so late in a long episode a sample can land one frame apart in the two files, which scores like
    a ruined encode (mean around 80, single frames near 25). A sample under the mean limit is therefore scored again
    shifted up to 2 frames either way (setting *Frames to search*), and the best pairing counts.
-4. **Fail:** re-encode once from the original at +25%, and raise Bitrate Shrink's preset for that release to the same
+4. **Fail:** re-encode once from the original at +25% of the bitrate Bitrate Shrink asked for (its tag; the measured bitrate only without one), and raise Bitrate Shrink's preset for that release to the same
    bitrate, so its next episodes start there. If the retry fails too (or no sample could be scored), the task's result
    becomes the original and the post-processor copies nothing over it. Bitrate Shrink then sees no saving and
    remembers the file, so it is not queued again.
