@@ -14,16 +14,20 @@ An [Unmanic](https://docs.unmanic.app/) plugin repository. It uses the layout of
 In Unmanic, go to **Plugins → Add new → Add repository** and add:
 
 ```
-https://git.nidde.nu/Python/unmanic-bitrate-shrink/raw/branch/repo/repo.json
+https://raw.githubusercontent.com/niddelicious/unmanic-bitrate-shrink/repo/repo.json
 ```
+
+The source lives on [git.nidde.nu](https://git.nidde.nu/Python/unmanic-bitrate-shrink); Forgejo push-mirrors it to
+[GitHub](https://github.com/niddelicious/unmanic-bitrate-shrink), and Unmanic reads the `repo` branch from there.
 
 Then install plugins from it like any other repository.
 
 ### Installing without the repository
 
 Unmanic doesn't fetch a custom repository itself: its central server at `api.unmanic.app` fetches `repo.json` and hands
-it back. If that server can't reach git.nidde.nu (for example because Cloudflare challenges it), Unmanic logs
-"Repo metadata missing name" and lists no plugins, even though the URL opens fine in a browser.
+it back, and it only accepts repositories hosted on GitHub. For any other host (git.nidde.nu included) it answers 403
+with an empty repository, so Unmanic logs "Repo metadata missing name" and lists no plugins, even though the URL opens
+fine in a browser. That is why the repository is read from the GitHub mirror.
 
 Install from the zip instead. Download `<plugin_id>/<plugin_id>-<version>.zip` from the `repo` branch, e.g.
 `https://git.nidde.nu/Python/unmanic-bitrate-shrink/raw/branch/repo/bitrate_shrink/bitrate_shrink-0.6.0.zip`, and upload

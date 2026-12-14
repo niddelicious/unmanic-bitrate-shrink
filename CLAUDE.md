@@ -2,7 +2,8 @@
 
 An Unmanic plugin repository (several plugins), laid out like Unmanic's `unmanic-plugins` template.
 Plugins run inside the stock `josh5/unmanic` container (stacks/converters); this repo builds no image.
-Unmanic reads `https://git.nidde.nu/Python/unmanic-bitrate-shrink/raw/branch/repo/repo.json`.
+Unmanic reads `https://raw.githubusercontent.com/niddelicious/unmanic-bitrate-shrink/repo/repo.json`: a Forgejo push mirror copies this repo to
+GitHub, because api.unmanic.app only accepts GitHub-hosted repositories (it answers 403 for git.nidde.nu).
 
 - `config.json`: repository id/name/icon.
 - `source/<plugin_id>/`: one plugin each (`plugin.py`, `info.json`, `.gitignore`, optional `description.md`,

@@ -1,7 +1,9 @@
 # Builds the Unmanic plugin repository from source/ and publishes it to the `repo`
 # branch as a new commit on top of what is there (never a force-push).
-# Add this URL in Unmanic -> Plugins -> Add new -> Add repository:
-#   https://git.nidde.nu/Python/unmanic-bitrate-shrink/raw/branch/repo/repo.json
+# Forgejo push-mirrors this repository to GitHub, and Unmanic reads it from there
+# (api.unmanic.app only accepts GitHub-hosted repositories). Add this URL in
+# Unmanic -> Plugins -> Add new -> Add repository:
+#   https://raw.githubusercontent.com/niddelicious/unmanic-bitrate-shrink/repo/repo.json
 name: Publish Unmanic repository
 
 on:
@@ -20,10 +22,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Public address for the URLs written into repo.json. The runner itself reaches
-  # Forgejo on an internal address (github.server_url, e.g. http://forgejo:3000),
-  # which Unmanic cannot.
-  PUBLIC_URL: https://git.nidde.nu
+  # Public address of the published `repo` branch, written into repo.json. It is the
+  # GitHub push mirror, because api.unmanic.app refuses repositories hosted anywhere
+  # else (it answers 403 for git.nidde.nu without fetching it).
+  PUBLIC_BASE_URL: https://raw.githubusercontent.com/niddelicious/unmanic-bitrate-shrink/repo/
 
 jobs:
   publish:
@@ -45,7 +47,7 @@ jobs:
           fi
 
       - name: Build repository
-        run: python3 scripts/build_repo.py --out _repo --base-url "${PUBLIC_URL}/${{ github.repository }}/raw/branch/repo/"
+        run: python3 scripts/build_repo.py --out _repo --base-url "${PUBLIC_BASE_URL}"
 
       - name: Commit and push to the repo branch
         env:

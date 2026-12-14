@@ -39,7 +39,9 @@ from typing import Any, Dict, List, Tuple
 
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 SOURCE = os.path.join(ROOT, "source")
-DEFAULT_BASE_URL = "https://git.nidde.nu/Python/unmanic-bitrate-shrink/raw/branch/repo/"
+# api.unmanic.app only accepts repositories on GitHub, so the published URLs point at the GitHub push mirror
+# of this repository (niddelicious/unmanic-bitrate-shrink), not at git.nidde.nu.
+DEFAULT_BASE_URL = "https://raw.githubusercontent.com/niddelicious/unmanic-bitrate-shrink/repo/"
 
 REQUIRED_INFO = ("id", "name", "author", "version", "tags", "description", "compatibility", "priorities")
 REQUIRED_CONFIG = ("id", "name")
