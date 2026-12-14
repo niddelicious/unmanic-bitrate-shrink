@@ -37,7 +37,7 @@ class SettingsTest(unittest.TestCase):
     def test_probe_on_by_default_with_spec_limits(self) -> None:
         cfg = config()
         self.assertTrue(cfg.vmaf_probe)
-        self.assertEqual((cfg.vmaf_min_mean, cfg.vmaf_min_p5), (93, 85))
+        self.assertEqual((cfg.vmaf_min_mean, cfg.vmaf_min_p5), (92, 85))
         self.assertEqual(cfg.probe_ladder, (50, 65, 80, 100, 125))
 
     def test_ladder_setting_is_parsed_and_sorted(self) -> None:
@@ -90,7 +90,9 @@ class SearchTest(unittest.TestCase):
 class ScoringTest(unittest.TestCase):
     def test_judge(self) -> None:
         self.assertTrue(bs.judge([96.0] * 100, config()).passed)
-        self.assertFalse(bs.judge([92.0] * 100, config()).passed)
+        self.assertFalse(bs.judge([91.5] * 100, config()).passed)
+        self.assertTrue(bs.judge([92.66] * 100, config()).passed)  # The Daily Show's narrow 2026-12-14 fail at 93
+        self.assertFalse(bs.judge([92.66] * 100, config(vmaf_min_mean=93)).passed)
         self.assertFalse(bs.judge([97.0] * 90 + [70.0] * 10, config()).passed)  # good mean, bad tail
         self.assertFalse(bs.judge([], config()).passed)
 

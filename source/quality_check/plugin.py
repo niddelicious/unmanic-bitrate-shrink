@@ -11,7 +11,7 @@ episode that looks worse than its probe did.
 Rule (defaults):
   * samples   : 8 clips of 10 s, spread over the file (skipping the first and last
                 5%, where intros and credits are), scored frame by frame.
-  * pass      : mean VMAF >= 93 and 5th percentile >= 85 over all sampled frames.
+  * pass      : mean VMAF >= 92 and 5th percentile >= 85 over all sampled frames.
   * fail      : re-encode once from the original at a higher bitrate (+25%) and
                 check again. If that fails too, the original is kept. Either way
                 Bitrate Shrink's preset for that release is raised to the higher
@@ -65,7 +65,7 @@ BTBN_URL = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpe
 KNOWN_FFMPEGS: Tuple[str, ...] = ("ffmpeg", "/usr/lib/btbn-ffmpeg/bin/ffmpeg")
 
 DEFAULTS: Dict[str, Any] = {
-    "min_vmaf_mean": 93,
+    "min_vmaf_mean": 92,
     "min_vmaf_p5": 85,
     "sample_count": 8,
     "sample_seconds": 10,
@@ -166,7 +166,7 @@ try:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             self.form_settings: Dict[str, Dict[str, Any]] = {
-                "min_vmaf_mean": {"label": "Pass if the mean VMAF of the samples is at least (93-95 looks the same on a TV)"},
+                "min_vmaf_mean": {"label": "Pass if the mean VMAF of the samples is at least (92-95 looks the same on a TV; higher also demands film grain and noise be kept)"},
                 "min_vmaf_p5": {"label": "... and the 5th percentile (the worst 5% of frames) is at least"},
                 "sample_count": {"label": "Number of samples per file (6-10 is plenty)"},
                 "sample_seconds": {"label": "Length of each sample (seconds)"},

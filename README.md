@@ -86,7 +86,7 @@ Width counts as well as height, so cropped widescreen (e.g. 1920x800) uses the 1
 2. **Pick the bitrate, before encoding:** if the file matches a **preset** (step 3), its bitrate is used straight away.
    Otherwise a **VMAF probe** runs: 6 samples of 10 s are encoded at a ladder of bitrates (50/65/80/100/125% of the
    tier target, without rungs that would save less than 20% against the source) and scored with VMAF against the
-   original. A binary search finds the cheapest bitrate that passes (mean >= 93 and 5th percentile >= 85) in about 3
+   original. A binary search finds the cheapest bitrate that passes (mean >= 92 and 5th percentile >= 85) in about 3
    probes, 1-2 minutes. If nothing passes, the file is left alone (and remembered in `rejected.json`).
 3. **Presets per release:** each probe result goes into `bitrate_presets.json` in the plugin's profile folder, grouped by
    `show|source codec|tier|frame rate|bit depth|encoder`, with the source's video bitrate. A later file in the same group
@@ -179,7 +179,7 @@ did. It runs **after** Bitrate Shrink in the Worker and Post-processor flows.
 | Setting | Default | What it does |
 | --- | --- | --- |
 | Samples | 8 x 10 s | spread over the middle 90% of the file; about a minute per 1080p episode on the CPU |
-| Pass | mean >= 93, 5th percentile >= 85 | pooled over every sampled frame; keep them equal to Bitrate Shrink's |
+| Pass | mean >= 92, 5th percentile >= 85 | pooled over every sampled frame; keep them equal to Bitrate Shrink's |
 | Retry | +25% bitrate, once | re-encoded from the original; skipped if it would save less than 20% |
 | Alignment | 2 frames | a low sample is re-scored shifted up to this many frames either way; 0 = off |
 | Trust | 3 comfortable passes, then every 5th episode | per release; "comfortable" = both scores 2 points above the limits |

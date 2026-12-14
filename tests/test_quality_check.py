@@ -52,7 +52,7 @@ def verdict(passed: bool, comfortable: bool = False) -> qc.Verdict:
 class ConfigTest(unittest.TestCase):
     def test_defaults_match_the_spec(self) -> None:
         cfg = config()
-        self.assertEqual((cfg.min_vmaf_mean, cfg.min_vmaf_p5), (93, 85))
+        self.assertEqual((cfg.min_vmaf_mean, cfg.min_vmaf_p5), (92, 85))
         self.assertEqual((cfg.sample_count, cfg.sample_seconds), (8, 10))
         self.assertEqual(cfg.encoder, "hevc_nvenc")
         self.assertTrue(cfg.download_ffmpeg)
@@ -60,7 +60,7 @@ class ConfigTest(unittest.TestCase):
 
     def test_blank_settings_fall_back_to_defaults(self) -> None:
         cfg = config(min_vmaf_mean="", sample_count=None)
-        self.assertEqual(cfg.min_vmaf_mean, 93)
+        self.assertEqual(cfg.min_vmaf_mean, 92)
         self.assertEqual(cfg.sample_count, 8)
 
     def test_thresholds_are_tunable(self) -> None:
@@ -116,7 +116,7 @@ class JudgeTest(unittest.TestCase):
         self.assertTrue(v.comfortable)
 
     def test_fails_low_mean(self) -> None:
-        v = qc.judge([92.0] * 100, config())
+        v = qc.judge([91.5] * 100, config())
         self.assertFalse(v.passed)
         self.assertFalse(v.comfortable)
 

@@ -20,7 +20,7 @@ Rule (defaults):
                 otherwise keep the original and remember it so it is not retried.
   * VMAF probe: before the full encode, a few 10 s samples are encoded at a ladder of
                 bitrates around the tier target (50-125%), scored with VMAF against the
-                original, and the cheapest bitrate that passes (mean >= 93, p5 >= 85) is
+                original, and the cheapest bitrate that passes (mean >= 92, p5 >= 85) is
                 used. The choice is kept as a preset per release (show, source codec,
                 resolution, frame rate, bit depth) and source bitrate in
                 bitrate_presets.json; a file within 10% of a preset's source bitrate
@@ -98,7 +98,7 @@ DEFAULTS: Dict[str, Any] = {
     "skip_hardlinked": True,
     "rename_codec_tag": True,
     "vmaf_probe": True,
-    "vmaf_min_mean": 93,
+    "vmaf_min_mean": 92,
     "vmaf_min_p5": 85,
     "probe_samples": 6,
     "probe_seconds": 10,
