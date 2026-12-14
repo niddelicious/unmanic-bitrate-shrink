@@ -798,6 +798,21 @@ def write_state(directory: str, state: TaskState) -> None:
 # --------------------------------------------------------------------------
 # Re-encode command (same shape as Bitrate Shrink's)
 # --------------------------------------------------------------------------
+# mkvmerge's statistics tags describe the source stream; `-c copy` of the metadata
+# would carry them onto the re-encoded video, where they would be wrong (a 2 Mbps
+# encode still claiming 9.7 Mbps). Clear them on the new video stream.
+STATS_TAGS: Tuple[str, ...] = ("BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES", "_STATISTICS_TAGS",
+                               "_STATISTICS_WRITING_APP", "_STATISTICS_WRITING_DATE_UTC")
+
+
+def clear_stats_args() -> List[str]:
+    args: List[str] = []
+    for key in STATS_TAGS:
+        for name in (key, f"{key}-eng"):
+            args += ["-metadata:s:v:0", f"{name}="]
+    return args
+
+
 def build_command(file_in: str, file_out: str, cfg: Config, kbps: int) -> List[str]:
     ext = os.path.splitext(file_out)[1].lower()
     rate = ["-b:v:0", f"{kbps}k", "-maxrate:v:0", f"{int(kbps * 1.5)}k", "-bufsize:v:0", f"{kbps * 2}k"]
@@ -813,6 +828,7 @@ def build_command(file_in: str, file_out: str, cfg: Config, kbps: int) -> List[s
     else:
         cmd += ["-c:v:0", "hevc_nvenc", "-preset", cfg.nvenc_preset, "-tune", "hq",
                 "-rc", "vbr", "-spatial_aq", "1", *rate]
+    cmd += clear_stats_args()
     if ext in (".mp4", ".m4v"):
         cmd += ["-tag:v:0", "hvc1", "-movflags", "+faststart+use_metadata_tags"]
     # Bitrate Shrink's tag: marks the file as an output of this flow, so it is never converted again.

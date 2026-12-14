@@ -169,3 +169,33 @@ class RunnerTest(StateTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StaleStatsTest(unittest.TestCase):
+    @staticmethod
+    def _raw(bps_tag: str, total: str) -> Dict[str, Any]:
+        return {"format": {"duration": "2400", "size": "700000000", "bit_rate": total},
+                "streams": [{"codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080,
+                             "avg_frame_rate": "30000/1001", "tags": {"BPS": bps_tag}},
+                            {"codec_type": "audio", "codec_name": "eac3", "channels": 2, "bit_rate": "224000"}]}
+
+    def test_impossible_stream_tag_is_ignored(self) -> None:
+        info = bs.analyse(self._raw("9780000", "2350000"))
+        assert info is not None
+        self.assertAlmostEqual(info.video_bps, 2350000 - 224000)
+        self.assertTrue(info.bitrate_source.startswith("stale stream tag"))
+
+    def test_plausible_stream_tag_is_trusted(self) -> None:
+        info = bs.analyse(self._raw("2100000", "2350000"))
+        assert info is not None
+        self.assertEqual(info.video_bps, 2100000)
+        self.assertEqual(info.bitrate_source, "stream")
+
+    def test_new_encodes_clear_the_statistics_tags(self) -> None:
+        for cmd in (bs.build_command("/in.mkv", "/out.mkv", config(), 2000),
+                    qc.build_command("/in.mkv", "/out.mkv", qc.Config.from_mapping(dict(qc.DEFAULTS)), 2500)):
+            cleared = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-metadata:s:v:0"]
+            self.assertIn("BPS=", cleared)
+            self.assertIn("BPS-eng=", cleared)
+            self.assertIn("NUMBER_OF_BYTES-eng=", cleared)
+            self.assertNotIn("-metadata:s:a:0", cmd)  # audio keeps its (still true) statistics

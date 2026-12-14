@@ -444,9 +444,13 @@ def analyse(info: Optional[JsonDict]) -> Optional[VideoInfo]:
 
     video_bps = _stream_bps(v)
     source = "stream"
+    stale = bool(video_bps and total_bps and video_bps > total_bps * 1.02)
+    if stale:  # impossible: a stream tag copied from an earlier source (stale MKV BPS)
+        video_bps = 0.0
     if not video_bps:
         video_bps = max(total_bps - audio_bps, 0.0)
-        source = "total-minus-audio" + (" (audio estimated)" if audio_estimated else "")
+        source = ("stale stream tag, " if stale else "") + "total-minus-audio" + \
+            (" (audio estimated)" if audio_estimated else "")
 
     return VideoInfo(
         codec=str(v.get("codec_name") or ""),
@@ -529,6 +533,21 @@ def video_codec_args(cfg: Config, target_kbps: int) -> List[str]:
             "-rc", "vbr", "-spatial_aq", "1", *rate]
 
 
+# mkvmerge's statistics tags describe the source stream; `-c copy` of the metadata
+# would carry them onto the re-encoded video, where they would be wrong (a 2 Mbps
+# encode still claiming 9.7 Mbps). Clear them on the new video stream.
+STATS_TAGS: Tuple[str, ...] = ("BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES", "_STATISTICS_TAGS",
+                               "_STATISTICS_WRITING_APP", "_STATISTICS_WRITING_DATE_UTC")
+
+
+def clear_stats_args() -> List[str]:
+    args: List[str] = []
+    for key in STATS_TAGS:
+        for name in (key, f"{key}-eng"):
+            args += ["-metadata:s:v:0", f"{name}="]
+    return args
+
+
 def build_command(file_in: str, file_out: str, cfg: Config, target_kbps: int,
                   tag: Optional[str] = None) -> List[str]:
     ext = os.path.splitext(file_out)[1].lower()
@@ -539,6 +558,7 @@ def build_command(file_in: str, file_out: str, cfg: Config, target_kbps: int,
         cmd += ["-map", "0:t?"]
     cmd += ["-c", "copy"]
     cmd += video_codec_args(cfg, target_kbps)
+    cmd += clear_stats_args()
 
     if ext in (".mp4", ".m4v"):
         cmd += ["-tag:v:0", "hvc1", "-movflags", "+faststart+use_metadata_tags"]
