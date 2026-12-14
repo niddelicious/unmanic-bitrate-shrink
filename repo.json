@@ -25,14 +25,14 @@
                 "on_postprocessor_file_movement": 50
             },
             "tags": "video,ffmpeg,hevc,nvenc,vmaf,library file test",
-            "version": "0.10.0"
+            "version": "0.10.1"
         },
         {
             "author": "niddelicious",
             "compatibility": [
                 2
             ],
-            "description": "Optional final check after Bitrate Shrink: score the finished encode with sampled VMAF (8 x 10 s; pass at mean >= 93 and 5th percentile >= 85). On a fail, retry once at +25% and raise Bitrate Shrink's preset; if that fails too, keep the original. Trusted releases are only spot-checked.",
+            "description": "Optional final check after Bitrate Shrink: score the finished encode with sampled VMAF (8 x 10 s; pass at mean >= 92 and 5th percentile >= 85). On a fail, retry once at +25% and raise Bitrate Shrink's preset; if that fails too, keep the original. Trusted releases are only spot-checked.",
             "icon": "",
             "id": "quality_check",
             "name": "Quality Check (sampled VMAF)",
@@ -44,7 +44,7 @@
                 "on_postprocessor_file_movement": 60
             },
             "tags": "video,ffmpeg,vmaf,quality,hevc",
-            "version": "0.2.4"
+            "version": "0.2.5"
         }
     ]
 }
