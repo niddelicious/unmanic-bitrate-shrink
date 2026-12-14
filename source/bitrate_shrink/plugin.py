@@ -27,7 +27,10 @@ Rule (defaults):
                 reuses it, anything further off is probed and becomes a new preset.
                 Without an ffmpeg that has libvmaf, the tier target is used as before.
   * hardlinks : files with more than one hardlink (e.g. still seeding in a torrent
-                client) are skipped at every stage, so seeded data is never rewritten.
+                client) are skipped by default. Re-encoding them would be safe (Unmanic
+                unlinks the library file and moves the new one in; the seeded copy is
+                untouched), but it frees nothing while the torrent keeps the old data, so
+                for a while the show takes old + new space. Turn it off to convert anyway.
 
 Also runs standalone as a dry-run report (nothing is changed):
   python3 plugin.py /library/tv
@@ -250,7 +253,7 @@ try:
                     "select_options": [{"value": f"p{i}", "label": f"p{i}"} for i in range(1, 8)],
                 },
                 "hw_decode": {"label": "Decode on the GPU too (NVDEC, falls back to CPU when unsupported)"},
-                "skip_hardlinked": {"label": "Skip files with more than one hardlink (e.g. still seeding in a torrent client)"},
+                "skip_hardlinked": {"label": "Skip files with more than one hardlink (still seeding): converting them is safe, but uses extra space until the torrent is removed"},
                 "x265_preset": {
                     "label": "libx265 preset",
                     "input_type": "select",
@@ -407,8 +410,10 @@ def link_count(path: str) -> int:
 def hardlink_reason(path: str, cfg: Config) -> Optional[str]:
     """A reason to leave the file alone, if it shares its data with another link.
 
-    A hardlinked file is the same data a torrent client may be seeding: re-encoding
-    it could rewrite the seeded data, and frees no space until the other link goes."""
+    A hardlinked file shares its data with a torrent client's copy. Converting it is
+    safe (Unmanic removes the library link and moves the new file in, so the seeded
+    data is never written to), but no space is freed until the torrent goes, and
+    meanwhile the new file takes extra space."""
     if not cfg.skip_hardlinked:
         return None
     links = link_count(path)

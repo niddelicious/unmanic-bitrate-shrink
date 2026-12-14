@@ -3,20 +3,24 @@
 """
 Quality Check (sampled VMAF) - Unmanic plugin
 
-Runs after a re-encoding plugin such as Bitrate Shrink and checks that the new
-file still looks like the original, using Netflix's VMAF metric on a handful of
-short samples instead of the whole file.
+An optional final check after Bitrate Shrink. Bitrate Shrink already picks its
+bitrate with VMAF on samples before encoding; this plugin scores the finished
+file against the original (on samples of the full encode) to catch the rare
+episode that looks worse than its probe did.
 
 Rule (defaults):
   * samples   : 8 clips of 10 s, spread over the file (skipping the first and last
                 5%, where intros and credits are), scored frame by frame.
   * pass      : mean VMAF >= 93 and 5th percentile >= 85 over all sampled frames.
   * fail      : re-encode once from the original at a higher bitrate (+25%) and
-                check again. If that fails too, the original is kept.
-  * history   : results are kept per series in SQLite. Once a series has passed
-                comfortably a few times in a row (3), later episodes are only
-                spot-checked (every 5th). A series that needed a higher bitrate
-                gets it straight away for its next episodes.
+                check again. If that fails too, the original is kept. Either way
+                Bitrate Shrink's preset for that release is raised to the higher
+                bitrate, so its next episodes are encoded there from the start.
+  * spot checks: there is one memory of bitrates, Bitrate Shrink's presets. This
+                plugin only counts passes per release (same grouping: show, codec,
+                resolution, frame rate, bit depth, source bitrate within 10%), in
+                SQLite. After 3 comfortable passes in a row a release is checked
+                only every 5th episode; any fail starts the count over.
 
 VMAF needs an ffmpeg built with libvmaf. The ffmpeg in the josh5/unmanic image
 (jellyfin-ffmpeg) has none, so by default the plugin downloads a static build
@@ -70,6 +74,7 @@ DEFAULTS: Dict[str, Any] = {
     "spot_check_every": 5,
     "retry_step_percent": 25,
     "min_saving_percent": 20,
+    "preset_tolerance_percent": 10,
     "encoder": "hevc_nvenc",
     "nvenc_preset": "p5",
     "hw_decode": True,
@@ -107,6 +112,7 @@ class Config:
     spot_check_every: int
     retry_step_percent: float
     min_saving_percent: float
+    preset_tolerance_percent: float
     encoder: Encoder
     nvenc_preset: str
     hw_decode: bool
@@ -133,6 +139,7 @@ class Config:
             spot_check_every=max(int(_num(get("spot_check_every"))), 1),
             retry_step_percent=max(_num(get("retry_step_percent")), 1.0),
             min_saving_percent=min(max(_num(get("min_saving_percent")), 0.0), 99.0),
+            preset_tolerance_percent=min(max(_num(get("preset_tolerance_percent")), 0.0), 100.0),
             encoder=encoder,
             nvenc_preset=str(get("nvenc_preset")),
             hw_decode=_bool(get("hw_decode")),
@@ -165,6 +172,7 @@ try:
                 "spot_check_every": {"label": "In a trusted series, check every Nth episode"},
                 "retry_step_percent": {"label": "On a fail, re-encode once at this much higher bitrate (%)"},
                 "min_saving_percent": {"label": "Don't retry if the higher bitrate would save less than this compared with the original (%)"},
+                "preset_tolerance_percent": {"label": "Treat sources within this much of each other's bitrate as the same release (%; use the same as Bitrate Shrink)"},
                 "encoder": {
                     "label": "Encoder for the retry (use the same as Bitrate Shrink)",
                     "input_type": "select",
@@ -226,6 +234,8 @@ class MediaInfo:
     height: int
     duration: float   # seconds
     video_bps: float  # stream bitrate, or total minus audio
+    pix_fmt: str = ""
+    fps: float = 0.0  # 0 = unknown
 
     @property
     def tier(self) -> str:
@@ -286,7 +296,18 @@ def analyse(info: Optional[JsonDict], trust_tags: bool = True) -> Optional[Media
                         for a in streams if a.get("codec_type") == "audio")
         video_bps = max(total_bps - audio_bps, 0.0)
     return MediaInfo(codec=str(v.get("codec_name") or ""), width=int(_num(v.get("width"))),
-                     height=int(_num(v.get("height"))), duration=duration, video_bps=video_bps)
+                     height=int(_num(v.get("height"))), duration=duration, video_bps=video_bps,
+                     pix_fmt=str(v.get("pix_fmt") or ""), fps=frame_rate(v))
+
+
+def frame_rate(stream: JsonDict) -> float:
+    """Frames per second from ffprobe's avg_frame_rate (or r_frame_rate), e.g. '24000/1001'."""
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        num, _, den = str(stream.get(key) or "").partition("/")
+        fps = _num(num) / _num(den) if _num(den) else _num(num)
+        if 0 < fps < 1000:
+            return fps
+    return 0.0
 
 
 # --------------------------------------------------------------------------
@@ -501,24 +522,62 @@ def series_name(path: str) -> str:
     return os.path.basename(parent) or parent
 
 
-def bitrate_band(video_bps: float) -> str:
-    """Rough source bitrate band, so a series' 4 Mbps WEB-DLs and 15 Mbps remuxes
-    don't share settings."""
-    kbps = video_bps / 1000
-    for limit in (3000, 6000, 10000, 20000):
-        if kbps < limit:
-            return f"<{limit // 1000}M"
-    return ">=20M"
+def release_group(path: str, source: MediaInfo, encoder: str) -> str:
+    """The same grouping as Bitrate Shrink's presets: show, source video codec,
+    resolution tier, frame rate and bit depth, and the encoder."""
+    fps = f"{round(source.fps)}fps" if source.fps else "?fps"
+    depth = "10bit" if re.search(r"p1[02]", source.pix_fmt) else "8bit"
+    return f"{series_name(path)}|{source.codec}|{source.tier}|{fps}|{depth}|{encoder}"
 
 
-def series_key(path: str, source: MediaInfo) -> str:
-    return f"{series_name(path)}|{source.codec}|{source.tier}|{bitrate_band(source.video_bps)}"
+def closest_anchor(anchors: Sequence[int], source_kbps: float, tolerance_percent: float) -> Optional[int]:
+    """The anchor (a source bitrate a preset was made for) closest to this source,
+    if within the tolerance; None means this is a new kind of release."""
+    usable = [a for a in anchors if a > 0 and abs(source_kbps - a) <= a * tolerance_percent / 100]
+    return min(usable, key=lambda a: abs(source_kbps - a), default=None)
+
+
+def presets_path(base: str) -> str:
+    """Bitrate Shrink's preset file: its profile folder sits next to ours."""
+    return os.path.join(os.path.dirname(base.rstrip(os.sep)), "bitrate_shrink", "bitrate_presets.json")
+
+
+def raise_preset(path: str, group: str, source_kbps: float, kbps: int, tolerance_percent: float) -> Optional[int]:
+    """Raise Bitrate Shrink's preset for this release to `kbps`, so its next episodes
+    are encoded at the bitrate that is known to be needed. Returns the preset's old
+    bitrate, or None if there is no matching preset (e.g. Bitrate Shrink's probe is off)
+    or it is already at least that high. Other presets are left alone."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    presets = data.get(group) if isinstance(data, dict) else None
+    if not isinstance(presets, list):
+        return None
+    anchors = [int(_num(p.get("source_kbps"))) for p in presets if isinstance(p, dict)]
+    anchor = closest_anchor(anchors, source_kbps, tolerance_percent)
+    if anchor is None:
+        return None
+    for preset in presets:
+        if isinstance(preset, dict) and int(_num(preset.get("source_kbps"))) == anchor:
+            old = int(_num(preset.get("kbps")))
+            if old <= 0 or old >= kbps:
+                return None
+            preset["kbps"] = kbps
+            preset["raised_by_quality_check"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            break
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+    return old
 
 
 @dataclass(frozen=True)
 class SeriesEntry:
     key: str
-    bitrate_kbps: int     # 0 = whatever the encoding plugin chose; >0 = raised after a fail
+    bitrate_kbps: int     # bitrate this plugin last re-encoded at (log only)
     comfortable_in_row: int
     since_check: int      # episodes skipped since the last measurement
     passes: int
@@ -534,20 +593,12 @@ class Plan:
 def plan_check(entry: Optional[SeriesEntry], cfg: Config) -> Plan:
     """Measure this episode, or trust the series and skip it."""
     if entry is None:
-        return Plan("measure", "first episode of this series")
+        return Plan("measure", "first episode of this release")
     if entry.comfortable_in_row < cfg.trusted_after:
-        return Plan("measure", f"series not trusted yet ({entry.comfortable_in_row}/{cfg.trusted_after} comfortable passes)")
+        return Plan("measure", f"release not trusted yet ({entry.comfortable_in_row}/{cfg.trusted_after} comfortable passes)")
     if entry.since_check + 1 >= cfg.spot_check_every:
-        return Plan("measure", f"spot check (every {cfg.spot_check_every}th episode of a trusted series)")
-    return Plan("skip", f"trusted series, next spot check in {cfg.spot_check_every - entry.since_check - 1} episode(s)")
-
-
-def boost_kbps(entry: Optional[SeriesEntry], encoded_kbps: float) -> int:
-    """Bitrate to re-encode at straight away, because the series needed more before.
-    0 when the encoding plugin's own result is good enough to check as it is."""
-    if entry is None or entry.bitrate_kbps <= 0:
-        return 0
-    return entry.bitrate_kbps if entry.bitrate_kbps > encoded_kbps * 1.05 else 0
+        return Plan("measure", f"spot check (every {cfg.spot_check_every}th episode of a trusted release)")
+    return Plan("skip", f"trusted release, next spot check in {cfg.spot_check_every - entry.since_check - 1} episode(s)")
 
 
 def retry_kbps(encoded_kbps: float, source_kbps: float, cfg: Config) -> int:
@@ -636,10 +687,9 @@ class History:
 
     def record_check(self, key: str, path: str, stage: str, encoded_kbps: int, verdict: Verdict,
                      raised_kbps: int = 0) -> SeriesEntry:
-        """Store one measurement and update the series. `raised_kbps` is the bitrate
-        this file was (re-)encoded at by this plugin, if any: a pass at it becomes
-        the series' bitrate, and so does a final fail, so the next episode starts
-        there instead of failing the same way."""
+        """Store one measurement and update the release's pass counts. `raised_kbps`
+        is the bitrate this plugin re-encoded at, if any (kept for the log; the
+        bitrate memory itself is Bitrate Shrink's preset file)."""
         old = self.get(key) or SeriesEntry(key, 0, 0, 0, 0, 0)
         bitrate = raised_kbps if raised_kbps > 0 else old.bitrate_kbps
         new = SeriesEntry(
@@ -658,6 +708,16 @@ class History:
             self._upsert(db, new)
         return new
 
+    def trust_key(self, group: str, source_kbps: float, tolerance_percent: float) -> str:
+        """Trust is kept per release, like Bitrate Shrink's presets: '<group>|<anchor kbps>',
+        reusing an existing anchor within the tolerance, else a new one."""
+        with self._connect() as db:
+            keys = [str(r[0]) for r in db.execute("SELECT key FROM series WHERE substr(key, 1, ?) = ?",
+                                                  (len(group) + 1, group + "|")).fetchall()]
+        anchors = [int(_num(k[len(group) + 1:])) for k in keys]
+        anchor = closest_anchor(anchors, source_kbps, tolerance_percent)
+        return f"{group}|{anchor if anchor is not None else int(source_kbps)}"
+
     def iter_checks(self, key: str) -> Iterator[Tuple[str, str, float, float, bool]]:
         with self._connect() as db:
             rows = db.execute("SELECT path, stage, vmaf_mean, vmaf_p5, passed FROM checks "
@@ -675,9 +735,9 @@ def history_path(base: str) -> str:
 # --------------------------------------------------------------------------
 @dataclass(frozen=True)
 class TaskState:
-    stage: str          # "retry" or "boost": this plugin re-encoded the file, measure it now
+    stage: str          # "retry": this plugin re-encoded the file, measure it now; "final": done
     kbps: int           # bitrate of that re-encode
-    measure: bool       # False: a trusted series' boost, no measurement needed
+    measure: bool       # always True for a retry (kept for the state file's format)
     keep_original: bool = False
 
 
@@ -757,17 +817,12 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
 
     base = profile_dir()
     history = History(history_path(base))
-    key = series_key(original, source)
+    group = release_group(original, source, cfg.encoder)
+    key = history.trust_key(group, source.video_bps / 1000, cfg.preset_tolerance_percent)
     entry = history.get(key)
     encoded_kbps = int(encoded.video_bps / 1000)
 
     if state is None:  # first pass: the encoding plugin's result
-        boost = boost_kbps(entry, encoded_kbps)
-        if boost:
-            plan = plan_check(entry, cfg)
-            _log(log, f"series '{key}' needed {boost} kbps before, re-encoding at that instead of {encoded_kbps} kbps")
-            write_state(directory, TaskState("boost", boost, plan.action == "measure"))
-            return _reencode(data, original, cfg, boost)
         plan = plan_check(entry, cfg)
         if plan.action == "skip":
             history.record_skip(key)
@@ -777,11 +832,7 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
         return _check(data, cfg, history, key, original, file_in, source, encoded_kbps, directory, log,
                       stage="first", raised_kbps=0)
 
-    # Second pass: this plugin re-encoded the file (a retry or a series boost).
-    if not state.measure:
-        history.record_skip(key)
-        _log(log, f"not measured: trusted series at {state.kbps} kbps")
-        return data
+    # Second pass: this plugin re-encoded the file at a higher bitrate (the retry).
     return _check(data, cfg, history, key, original, file_in, source, encoded_kbps, directory, log,
                   stage=state.stage, raised_kbps=state.kbps)
 
@@ -818,6 +869,10 @@ def _check(data: RunnerData, cfg: Config, history: History, key: str, original: 
         return _keep_original(data, directory, original, log,
                               f"a higher bitrate would save less than {cfg.min_saving_percent:g}%")
     _log(log, f"retrying once at {kbps} kbps")
+    group = key.rsplit("|", 1)[0]
+    old = raise_preset(presets_path(profile_dir()), group, source.video_bps / 1000, kbps, cfg.preset_tolerance_percent)
+    if old is not None:
+        _log(log, f"raised Bitrate Shrink's preset for '{group}' from {old} to {kbps} kbps for the next episodes")
     write_state(directory, TaskState("retry", kbps, True))
     return _reencode(data, original, cfg, kbps)
 

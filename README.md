@@ -67,8 +67,10 @@ library, as Bitrate Shrink does.
 
 ### Bitrate Shrink
 
-Shrinks over-sized video. Anything whose **video** bitrate is above a per-resolution target gets re-encoded to HEVC at
-that target. The result replaces the original only if it saves real space.
+Shrinks over-sized video. Anything whose **video** bitrate is above a per-resolution target gets re-encoded to HEVC.
+The bitrate is picked per release with VMAF on samples **before** the encode (or reused from a preset), and the result
+replaces the original only if it saves real space. The targets below decide which files are queued and centre the
+probe's bitrate ladder.
 
 | Tier | Frame size | Default target | Roughly |
 | --- | --- | --- | --- |
@@ -81,27 +83,38 @@ Width counts as well as height, so cropped widescreen (e.g. 1920x800) uses the 1
 #### How it decides
 
 1. **File test:** a file is queued only if its video bitrate is above its tier's target plus a leeway (default 30%), so nothing is re-encoded to save a few MB. 4K files are skipped by default: re-encoding can drop HDR / Dolby Vision, and there are few of them. The video bitrate is the stream's own bitrate or MKV `BPS` tag, or else total minus audio. Missing audio bitrates are estimated at 64 kbps per channel.
-2. **Worker:** the first video stream is encoded (at the probed or remembered bitrate, see 3 and 4) to HEVC with `hevc_nvenc` (NVIDIA GPU, default) or `libx265` (CPU). Audio, subtitles and attachments are copied untouched. MKV and MP4 keep their container; anything else becomes MKV.
-3. **VMAF probe** (on by default): before the full encode, the worker encodes 6 samples of 10 s at a ladder of bitrates
-   (50/65/80/100/125% of the tier target, without rungs that would save less than 20% against the source) and scores
-   them with VMAF against the original. A binary search finds the cheapest bitrate that passes (mean >= 93 and 5th
-   percentile >= 85) in about 3 probes, which takes 1-2 minutes. Then one full encode runs at that bitrate. If nothing passes, the
-   file is left alone (and remembered in `rejected.json` like any file that doesn't shrink enough).
-4. **Presets per release:** each probe result goes into `bitrate_presets.json` in the plugin's profile folder, grouped by
+2. **Pick the bitrate, before encoding:** if the file matches a **preset** (step 3), its bitrate is used straight away.
+   Otherwise a **VMAF probe** runs: 6 samples of 10 s are encoded at a ladder of bitrates (50/65/80/100/125% of the
+   tier target, without rungs that would save less than 20% against the source) and scored with VMAF against the
+   original. A binary search finds the cheapest bitrate that passes (mean >= 93 and 5th percentile >= 85) in about 3
+   probes, 1-2 minutes. If nothing passes, the file is left alone (and remembered in `rejected.json`).
+3. **Presets per release:** each probe result goes into `bitrate_presets.json` in the plugin's profile folder, grouped by
    `show|source codec|tier|frame rate|bit depth|encoder`, with the source's video bitrate. A later file in the same group
-   whose source bitrate is within 10% (`preset_tolerance_percent`) of a preset reuses it without probing; the closest
-   preset wins. Anything else (another codec, resolution, frame rate or bit depth, or a source bitrate further off) is
-   probed and added as a new preset, so one show can hold several. Presets are never replaced or removed by the plugin. Audio isn't part of it: it is copied and doesn't
-   affect the video bitrate. Different VMAF limits or a different tier target probe again. Delete a preset to force a
-   new probe. Without an ffmpeg with libvmaf (see [Quality Check](#ffmpeg-with-libvmaf)), the tier target is used as
-   before.
-5. **Post-processor:** the original is replaced only if the new file is at least 20% smaller. Otherwise the original stays, and the file is remembered (`rejected.json`) so it is not queued again unless its size changes.
+   whose source bitrate is within 10% (`preset_tolerance_percent`) of a preset reuses it; the closest preset wins.
+   Anything else is probed and **added** as a new preset, so one show holds one preset per kind of release. Presets are
+   never replaced; the only change ever made to one is Quality Check raising its bitrate after a failed full encode.
+   Audio isn't part of the grouping: it is copied and doesn't affect the video bitrate. Different VMAF limits or a
+   different tier target probe again. Delete a preset to force a new probe. Without an ffmpeg with libvmaf (see
+   [Quality Check](#ffmpeg-with-libvmaf)), the fixed tier target is used.
+4. **Worker:** one full encode of the first video stream to HEVC at that bitrate, with `hevc_nvenc` (NVIDIA GPU, default)
+   or `libx265` (CPU). Audio, subtitles and attachments are copied untouched. MKV and MP4 keep their container; anything
+   else becomes MKV.
+5. **Post-processor:** the original is replaced only if the new file is at least 20% smaller. Otherwise the original
+   stays, and the file is remembered (`rejected.json`) so it is not queued again unless its size changes.
 
 Files shorter than 60 seconds (samples, extras) are ignored. Every threshold is configurable in the plugin settings.
 
 ##### Hardlinks and seeding
 
-If Sonarr/Radarr hardlink downloads into the library, the library file and the torrent client's file are the same data. Re-encoding such a file could rewrite what the client is seeding, and frees no space until the torrent is removed anyway. So files with more than one hardlink are skipped at every stage (file test, worker and post-processor), and are picked up once the torrent is removed. The dry-run report lists them separately.
+If Sonarr/Radarr hardlink downloads into the library, the library file and the torrent client's file share the same
+data. Converting such a file is **safe**: Unmanic writes the new file next to it, removes the library's link and renames
+the new file into place, so the torrent's copy is never written to. But it frees nothing while the torrent still holds
+the old data, and until the torrent is removed the episode takes the old *and* the new size.
+
+So by default files with more than one hardlink are skipped, and picked up once the torrent is gone. Turn
+`skip_hardlinked` off to convert them straight away, for example together with qbit_manage's `noHL` cleanup, which
+removes torrents whose library link is gone once they meet their share limits. The dry-run report lists hardlinked
+files separately.
 
 #### Install
 
@@ -130,30 +143,30 @@ python3 -m unittest discover -s tests -v    # from the repo root
 
 ### Quality Check
 
-Checks that a re-encoded file still looks like the original, with Netflix's **VMAF** metric (0-100; 93-95 is "can't
-tell the difference on a TV"). It runs **after** Bitrate Shrink in the Worker and Post-processor flows.
-Since Bitrate Shrink 0.5.0 picks its bitrate with a VMAF probe *before* encoding, Quality Check is an optional final
-check on the full file. Its retry and per-series history only matter when a full encode scores worse than its samples did.
+An **optional** final check on the finished file, with Netflix's **VMAF** metric (0-100; 93-95 is "can't tell the
+difference on a TV"). Bitrate Shrink already picks its bitrate with VMAF on samples *before* encoding; Quality Check
+scores samples of the *full encode* against the original, to catch an episode that looks worse in full than its probe
+did. It runs **after** Bitrate Shrink in the Worker and Post-processor flows.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
 | Samples | 8 x 10 s | spread over the middle 90% of the file; about a minute per 1080p episode on the CPU |
-| Pass | mean >= 93, 5th percentile >= 85 | pooled over every sampled frame; both tunable |
+| Pass | mean >= 93, 5th percentile >= 85 | pooled over every sampled frame; keep them equal to Bitrate Shrink's |
 | Retry | +25% bitrate, once | re-encoded from the original; skipped if it would save less than 20% |
-| Trust | 3 comfortable passes, then every 5th episode | "comfortable" = both scores 2 points above the limits |
+| Trust | 3 comfortable passes, then every 5th episode | per release; "comfortable" = both scores 2 points above the limits |
 
 #### How it decides
 
 1. **Nothing re-encoded:** if no earlier plugin produced a new file, there is nothing to check.
-2. **History:** results are kept per series in SQLite (`history.sqlite` in the plugin's profile folder), keyed by show
-   (the folder above `Season NN`), source codec, resolution and source bitrate band. A new or untrusted series is always
-   measured. A trusted series is spot-checked. A series that needed a higher bitrate before is re-encoded at that bitrate
-   straight away, instead of measuring the cheap encode first.
-3. **Measure:** each sample is scored with `libvmaf` (model `vmaf_v0.6.1`), distorted scaled to the reference size.
-4. **Fail:** re-encode once from the original at +25% and measure again. If that fails too (or no sample could be
-   scored), the task's result becomes the original and the post-processor copies nothing over it. Bitrate Shrink then
-   sees no saving and remembers the file, so it is not queued again. The series keeps the higher bitrate, so its next
-   episode starts there.
+2. **Measure or trust:** releases are grouped exactly like Bitrate Shrink's presets (show, codec, tier, frame rate, bit
+   depth, encoder, source bitrate within 10%). A new or untrusted release is always measured; a trusted one only every
+   5th episode. `history.sqlite` holds only these pass counts and a log of every check. It stores no bitrates: the one
+   memory of bitrates is Bitrate Shrink's presets.
+3. **Measure:** each sample is scored with `libvmaf` (model `vmaf_v0.6.1`), frames paired by index.
+4. **Fail:** re-encode once from the original at +25%, and raise Bitrate Shrink's preset for that release to the same
+   bitrate, so its next episodes start there. If the retry fails too (or no sample could be scored), the task's result
+   becomes the original and the post-processor copies nothing over it. Bitrate Shrink then sees no saving and
+   remembers the file, so it is not queued again.
 
 #### ffmpeg with libvmaf
 

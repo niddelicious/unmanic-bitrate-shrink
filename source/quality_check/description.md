@@ -1,14 +1,14 @@
 ### Quality Check (sampled VMAF)
 
-Checks that a re-encoded file still looks like the original, using Netflix's **VMAF** metric (0-100; 93-95 is "can't tell the difference on a TV"). Put it **after** Bitrate Shrink (or any other re-encoding plugin) in the library's Worker and Post-processor flows.
+An **optional** final check. Bitrate Shrink already picks each file's bitrate with VMAF on samples *before* it encodes. This plugin scores the *finished* encode against the original, to catch the rare episode that looks worse in full than its probe samples did. Put it **after** Bitrate Shrink in the Worker and Post-processor flows, or leave it out.
 
-- **Samples, not the whole file:** 8 clips of 10 s, spread over the middle 90% of the file (intros and credits skipped). That takes a minute or two per episode on the CPU instead of as long as the encode.
-- **Pass:** the mean VMAF over all sampled frames is at least **93** and the 5th percentile (the worst 5% of frames) is at least **85**. Both are settings.
-- **Fail:** the file is re-encoded once, from the original, at a 25% higher bitrate and checked again. If that fails too, or the higher bitrate would no longer save 20% against the original, the **original is kept**. Bitrate Shrink then sees no saving and won't queue the file again.
-- **History per series:** results are stored in SQLite (`history.sqlite` in the plugin's profile folder), keyed by show, source codec, resolution and source bitrate band. After 3 comfortable passes in a row (both scores 2 points above the limits) the series is trusted and only every 5th episode is checked. A series that needed a higher bitrate gets it straight away for its next episodes.
-- **ffmpeg with libvmaf:** the ffmpeg in the josh5/unmanic image doesn't have libvmaf, so on first use the plugin downloads a static build (BtbN, GPL, about 65 MB) into its profile folder. You can point it at your own ffmpeg instead, or turn the download off. Without a usable ffmpeg the check is skipped and logged; it never blocks the encode.
+- **Samples of the full encode:** 8 clips of 10 s from the middle 90% of the file, about a minute per episode on the CPU.
+- **Pass:** mean VMAF of all sampled frames at least **93** and the 5th percentile (worst 5% of frames) at least **85**. Use the same limits as Bitrate Shrink.
+- **Fail:** the file is re-encoded once, from the original, at +25% and checked again. Bitrate Shrink's **preset** for that release is raised to the higher bitrate at the same time, so later episodes are encoded there from the start. If the retry also fails, or +25% would no longer save 20%, the **original is kept**.
+- **One memory, not two:** the bitrates live only in Bitrate Shrink's presets. Quality Check just counts passes per release (the same grouping: show, codec, resolution, frame rate, bit depth, source bitrate within 10%). After 3 comfortable passes in a row a release is only spot-checked every 5th episode; a fail starts the count over. The counts are in `history.sqlite`, with a log of every check.
+- **ffmpeg with libvmaf:** downloaded once if needed (shared with Bitrate Shrink). Without one, the check is skipped and logged; it never blocks the encode.
 
-Use the same encoder settings as Bitrate Shrink: the retry encodes with them.
+Use the same encoder settings and preset tolerance as Bitrate Shrink.
 
 **Score two files by hand** (changes nothing):
 

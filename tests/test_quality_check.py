@@ -21,8 +21,24 @@ def config(**overrides: Any) -> qc.Config:
 
 
 def media(video_kbps: float = 6000, width: int = 1920, height: int = 1080, duration: float = 2400.0,
-          codec: str = "h264") -> qc.MediaInfo:
-    return qc.MediaInfo(codec=codec, width=width, height=height, duration=duration, video_bps=video_kbps * 1000)
+          codec: str = "h264", fps: float = 23.976, pix_fmt: str = "yuv420p") -> qc.MediaInfo:
+    return qc.MediaInfo(codec=codec, width=width, height=height, duration=duration, video_bps=video_kbps * 1000,
+                        pix_fmt=pix_fmt, fps=fps)
+
+
+GROUP = "Show|h264|1080|24fps|8bit|hevc_nvenc"
+
+
+def write_presets(path: str, presets: List[Dict[str, Any]]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({GROUP: presets}, f)
+
+
+def read_presets(path: str) -> List[Dict[str, Any]]:
+    with open(path, "r", encoding="utf-8") as f:
+        data: Dict[str, List[Dict[str, Any]]] = json.load(f)
+    return data[GROUP]
 
 
 def entry(comfortable: int = 0, since: int = 0, bitrate: int = 0) -> qc.SeriesEntry:
@@ -142,11 +158,21 @@ class SeriesTest(unittest.TestCase):
         self.assertEqual(qc.series_name("/library/movies/Heat (1995)/Heat.mkv"), "Heat (1995)")
         self.assertNotEqual(qc.series_name("/library/tv/Season 2 Show/ep.mkv"), "tv")
 
-    def test_key_separates_sources(self) -> None:
+    def test_release_group_matches_bitrate_shrink(self) -> None:
         path = "/library/tv/Show/Season 01/ep.mkv"
-        self.assertNotEqual(qc.series_key(path, media(4000)), qc.series_key(path, media(15000)))
-        self.assertNotEqual(qc.series_key(path, media(codec="h264")), qc.series_key(path, media(codec="mpeg2video")))
-        self.assertEqual(qc.series_key(path, media(4000)), qc.series_key(path, media(5000)))
+        self.assertEqual(qc.release_group(path, media(), "hevc_nvenc"), GROUP)
+        self.assertEqual(qc.release_group(path, media(4000), "hevc_nvenc"), qc.release_group(path, media(15000), "hevc_nvenc"))
+        self.assertNotEqual(GROUP, qc.release_group(path, media(codec="mpeg2video"), "hevc_nvenc"))
+        self.assertNotEqual(GROUP, qc.release_group(path, media(fps=50), "hevc_nvenc"))
+        self.assertNotEqual(GROUP, qc.release_group(path, media(pix_fmt="yuv420p10le"), "hevc_nvenc"))
+        self.assertNotEqual(GROUP, qc.release_group(path, media(), "libx265"))
+
+    def test_closest_anchor_within_tolerance(self) -> None:
+        self.assertEqual(qc.closest_anchor([3500, 8000], 3700, 10), 3500)
+        self.assertEqual(qc.closest_anchor([3500, 3800], 3700, 10), 3800)
+        self.assertIsNone(qc.closest_anchor([3500, 8000], 5000, 10))
+        self.assertIsNone(qc.closest_anchor([], 5000, 10))
+        self.assertIsNone(qc.closest_anchor([0], 0, 10))
 
     def test_plan_measures_new_and_untrusted_series(self) -> None:
         cfg = config()
@@ -161,12 +187,6 @@ class SeriesTest(unittest.TestCase):
     def test_plan_spot_checks_every_nth(self) -> None:
         self.assertEqual(qc.plan_check(entry(comfortable=3, since=4), config()).action, "measure")
         self.assertEqual(qc.plan_check(entry(comfortable=9, since=0), config(spot_check_every=1)).action, "measure")
-
-    def test_boost_only_when_series_needed_more(self) -> None:
-        self.assertEqual(qc.boost_kbps(None, 2000), 0)
-        self.assertEqual(qc.boost_kbps(entry(bitrate=0), 2000), 0)
-        self.assertEqual(qc.boost_kbps(entry(bitrate=2500), 2000), 2500)
-        self.assertEqual(qc.boost_kbps(entry(bitrate=2050), 2000), 0)  # within 5%: already there
 
     def test_retry_bitrate(self) -> None:
         self.assertEqual(qc.retry_kbps(2000, 6000, config()), 2500)
@@ -232,16 +252,57 @@ class HistoryTest(unittest.TestCase):
         e = self.history.get("s")
         assert e is not None
         self.assertEqual(e.bitrate_kbps, 2500)
-        self.history.record_check("s", "/p2", "boost", 2500, verdict(True, comfortable=True))
-        e = self.history.get("s")
-        assert e is not None
-        self.assertEqual(e.bitrate_kbps, 2500)  # a later check without a raise keeps it
-        self.assertEqual([c[1] for c in self.history.iter_checks("s")], ["first", "retry", "boost"])
+        self.assertEqual([c[1] for c in self.history.iter_checks("s")], ["first", "retry"])
+
+    def test_trust_is_kept_per_release_within_tolerance(self) -> None:
+        key = self.history.trust_key(GROUP, 3500, 10)
+        self.assertEqual(key, f"{GROUP}|3500")
+        self.history.record_check(key, "/p", "first", 1300, verdict(True, comfortable=True))
+        self.assertEqual(self.history.trust_key(GROUP, 3700, 10), key)        # within 10%: same release
+        self.assertEqual(self.history.trust_key(GROUP, 8000, 10), f"{GROUP}|8000")  # further off: new one
+        self.assertEqual(self.history.trust_key("Other|h264|1080|24fps|8bit|hevc_nvenc", 3500, 10),
+                         "Other|h264|1080|24fps|8bit|hevc_nvenc|3500")
 
     def test_survives_reopening(self) -> None:
         self.history.record_check("s", "/p", "first", 2000, verdict(True, comfortable=True))
         again = qc.History(self.history.path)
         self.assertIsNotNone(again.get("s"))
+
+
+class RaisePresetTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = qc.presets_path(os.path.join(self.tmp.name, "quality_check"))
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_path_is_bitrate_shrinks_profile_folder(self) -> None:
+        self.assertEqual(qc.presets_path("/config/.unmanic/userdata/quality_check"),
+                         "/config/.unmanic/userdata/bitrate_shrink/bitrate_presets.json")
+
+    def test_raises_only_the_matching_preset(self) -> None:
+        write_presets(self.path, [{"source_kbps": 3500, "kbps": 1300}, {"source_kbps": 8000, "kbps": 2000}])
+        self.assertEqual(qc.raise_preset(self.path, GROUP, 3600, 1625, 10), 1300)
+        presets = read_presets(self.path)
+        self.assertEqual([p["kbps"] for p in presets], [1625, 2000])
+        self.assertEqual(len(presets), 2)  # nothing added or removed
+        self.assertIn("raised_by_quality_check", presets[0])
+
+    def test_never_lowers_or_touches_skips(self) -> None:
+        write_presets(self.path, [{"source_kbps": 3500, "kbps": 2000}, {"source_kbps": 8000, "kbps": 0}])
+        self.assertIsNone(qc.raise_preset(self.path, GROUP, 3500, 1625, 10))
+        self.assertIsNone(qc.raise_preset(self.path, GROUP, 8000, 2500, 10))
+        self.assertEqual([p["kbps"] for p in read_presets(self.path)], [2000, 0])
+
+    def test_no_matching_preset_or_file(self) -> None:
+        self.assertIsNone(qc.raise_preset(self.path, GROUP, 3500, 1625, 10))  # no file
+        write_presets(self.path, [{"source_kbps": 8000, "kbps": 2000}])
+        self.assertIsNone(qc.raise_preset(self.path, GROUP, 3500, 1625, 10))  # too far off
+        self.assertIsNone(qc.raise_preset(self.path, "Other|x", 8000, 2500, 10))
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("{broken")
+        self.assertIsNone(qc.raise_preset(self.path, GROUP, 8000, 2500, 10))
 
 
 class StateTest(unittest.TestCase):
@@ -359,7 +420,7 @@ class RunnerTest(unittest.TestCase):
         self.encoded = os.path.join(self.cache, "ep1-WORKING-1-1.mkv")
         self.scores: List[List[float]] = []
         self.patches = [
-            mock.patch.object(qc, "profile_dir", return_value=self.tmp.name),
+            mock.patch.object(qc, "profile_dir", return_value=os.path.join(self.tmp.name, "quality_check")),
             mock.patch.object(qc, "probe", side_effect=self._probe),
             mock.patch.object(qc, "find_ffmpeg", return_value="ffmpeg"),
             mock.patch.object(qc, "measure", side_effect=lambda *a, **k: self.scores.pop(0)),
@@ -375,7 +436,15 @@ class RunnerTest(unittest.TestCase):
     def _probe(self, path: str) -> Optional[Dict[str, Any]]:
         kbps = 6000 if path == self.original else 2000
         return {"format": {"duration": "2400", "bit_rate": str(kbps * 1000)},
-                "streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080}]}
+                "streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080,
+                             "avg_frame_rate": "24000/1001", "pix_fmt": "yuv420p"}]}
+
+    @property
+    def presets(self) -> str:
+        return qc.presets_path(os.path.join(self.tmp.name, "quality_check"))
+
+    def _history(self) -> qc.History:
+        return qc.History(qc.history_path(os.path.join(self.tmp.name, "quality_check")))
 
     def _data(self, file_in: str, pass_no: int = 2) -> Dict[str, Any]:
         return {"file_in": file_in, "file_out": os.path.join(self.cache, f"ep1-WORKING-2-{pass_no}.mkv"),
@@ -416,10 +485,9 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(out["file_in"], retried)
         self.assertFalse(out["repeat"])
         self.assertTrue(self._post()["run_default_file_copy"])
-        h = qc.History(qc.history_path(self.tmp.name))
-        e = h.get(qc.series_key(self.original, media(6000)))
+        e = self._history().get(f"{GROUP}|6000")
         assert e is not None
-        self.assertEqual(e.bitrate_kbps, 2500)
+        self.assertEqual((e.passes, e.fails), (1, 1))
 
     def test_second_fail_keeps_the_original(self) -> None:
         self.scores = [[85.0] * 100, [88.0] * 100]
@@ -444,19 +512,29 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(out["file_in"], self.encoded)
         self.assertTrue(self._post()["run_default_file_copy"])
 
-    def test_next_episode_of_boosted_series_is_reencoded_at_once(self) -> None:
-        self.scores = [[85.0] * 100, [96.0] * 100]
+    def test_fail_raises_bitrate_shrinks_preset(self) -> None:
+        write_presets(self.presets, [{"source_kbps": 6100, "kbps": 2000}, {"source_kbps": 12000, "kbps": 2500}])
+        self.scores = [[85.0] * 100]
         qc.on_worker_process(self._data(self.encoded))
-        qc.on_worker_process(self._data(os.path.join(self.cache, "ep1-WORKING-2-1.mkv"), pass_no=2))
-        os.remove(os.path.join(self.cache, qc.STATE_FILE))  # a new task
-        out = qc.on_worker_process(self._data(self.encoded))
-        self.assertTrue(out["repeat"])
-        self.assertIn("2500k", out["exec_command"])
-        self.assertEqual(self.scores, [])  # nothing measured on the cheap encode
+        self.assertEqual([p["kbps"] for p in read_presets(self.presets)], [2500, 2500])
+
+    def test_pass_leaves_the_presets_alone(self) -> None:
+        write_presets(self.presets, [{"source_kbps": 6100, "kbps": 2000}])
+        self.scores = [[96.0] * 100]
+        qc.on_worker_process(self._data(self.encoded))
+        self.assertEqual(read_presets(self.presets), [{"source_kbps": 6100, "kbps": 2000}])
+
+    def test_other_release_of_the_show_is_measured_separately(self) -> None:
+        h = self._history()
+        for _ in range(3):
+            h.record_check(f"{GROUP}|12000", "/p", "first", 2000, verdict(True, comfortable=True))
+        self.scores = [[96.0] * 100]
+        qc.on_worker_process(self._data(self.encoded))  # 6000 kbps source: not the trusted 12000 one
+        self.assertEqual(self.scores, [])  # it was measured
 
     def test_trusted_series_is_skipped(self) -> None:
-        h = qc.History(qc.history_path(self.tmp.name))
-        key = qc.series_key(self.original, media(6000))
+        h = self._history()
+        key = f"{GROUP}|6000"
         for _ in range(3):
             h.record_check(key, "/p", "first", 2000, verdict(True, comfortable=True))
         out = qc.on_worker_process(self._data(self.encoded))  # self.scores empty: measuring would raise
