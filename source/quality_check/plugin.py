@@ -80,6 +80,7 @@ DEFAULTS: Dict[str, Any] = {
     "hw_decode": True,
     "x265_preset": "medium",
     "vmaf_threads": 0,
+    "align_frames": 2,
     "ffmpeg_path": "",
     "download_ffmpeg": True,
     "ffmpeg_download_url": BTBN_URL,
@@ -118,6 +119,7 @@ class Config:
     hw_decode: bool
     x265_preset: str
     vmaf_threads: int
+    align_frames: int
     ffmpeg_path: str
     download_ffmpeg: bool
     ffmpeg_download_url: str
@@ -145,6 +147,7 @@ class Config:
             hw_decode=_bool(get("hw_decode")),
             x265_preset=str(get("x265_preset")),
             vmaf_threads=max(int(_num(get("vmaf_threads"))), 0),
+            align_frames=min(max(int(_num(get("align_frames"))), 0), 5),
             ffmpeg_path=str(raw.get("ffmpeg_path") or "").strip(),
             download_ffmpeg=_bool(get("download_ffmpeg")),
             ffmpeg_download_url=str(get("ffmpeg_download_url")).strip(),
@@ -194,6 +197,7 @@ try:
                                        ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower"]],
                 },
                 "vmaf_threads": {"label": "CPU threads for VMAF (0 = all)"},
+                "align_frames": {"label": "Frames to search either way when a sample scores low (0 = off)"},
                 "ffmpeg_path": {"label": "ffmpeg with libvmaf (leave empty to find or download one)"},
                 "download_ffmpeg": {"label": "Download a static ffmpeg with libvmaf if none is found"},
                 "ffmpeg_download_url": {"label": "Where to download it from (a .tar.xz with bin/ffmpeg inside)"},
@@ -390,15 +394,20 @@ def _filter_path(path: str) -> str:
 
 
 def vmaf_command(ffmpeg: str, reference: str, distorted: str, start: float, length: float,
-                 width: int, height: int, log_path: str, threads: int) -> List[str]:
+                 width: int, height: int, log_path: str, threads: int, offset: int = 0) -> List[str]:
     """ffmpeg command scoring one sample. Both inputs are seeked to the same time,
-    timestamps reset, and the distorted video scaled to the reference size."""
+    timestamps reset, and the distorted video scaled to the reference size.
+
+    `offset` shifts the pairing by whole frames: at +k the distorted frame i is
+    compared with reference frame i+k, at -k with reference frame i-k."""
     n_threads = threads or (os.cpu_count() or 4)
     # Frames are paired by index, not timestamp: containers round timestamps
     # differently (MKV to 1 ms), and pairing by time then shifts one input by a
     # frame now and then, which wrecks the score on noisy or moving content.
-    graph = (f"[0:v:0]settb=1,setpts=N,scale={width}:{height}:flags=bicubic,format=yuv420p[dis];"
-             f"[1:v:0]settb=1,setpts=N,format=yuv420p[ref];"
+    dis_trim = f"trim=start_frame={-offset},setpts=N," if offset < 0 else ""
+    ref_trim = f"trim=start_frame={offset},setpts=N," if offset > 0 else ""
+    graph = (f"[0:v:0]settb=1,setpts=N,{dis_trim}scale={width}:{height}:flags=bicubic,format=yuv420p[dis];"
+             f"[1:v:0]settb=1,setpts=N,{ref_trim}format=yuv420p[ref];"
              f"[dis][ref]libvmaf=model=version=vmaf_v0.6.1:n_threads={n_threads}:shortest=1"
              f":log_fmt=json:log_path={_filter_path(log_path)}")
     seek = ["-ss", f"{start:.3f}", "-t", f"{length:.3f}"]
@@ -407,37 +416,67 @@ def vmaf_command(ffmpeg: str, reference: str, distorted: str, start: float, leng
             "-lavfi", graph, "-an", "-sn", "-dn", "-f", "null", "-"]
 
 
+def align_offsets(frames: int) -> List[int]:
+    """Frame offsets to try, nearest first: 1, -1, 2, -2, ..."""
+    return [sign * k for k in range(1, frames + 1) for sign in (1, -1)]
+
+
+def _mean(scores: List[float]) -> float:
+    return sum(scores) / len(scores) if scores else 0.0
+
+
 def measure(ffmpeg: str, reference: str, distorted: str, ref_info: MediaInfo, cfg: Config,
             log: Optional[List[str]] = None) -> List[float]:
     """Pooled per-frame VMAF scores of all samples. A sample that fails to score is
-    logged and left out; if all fail the list is empty (and `judge` fails it)."""
+    logged and left out; if all fail the list is empty (and `judge` fails it).
+
+    Each file is seeked on its own, so a sample can land one frame apart in the
+    two files (the encode's timestamps can drift a millisecond or two from the
+    source's over an hour). A one-frame shift scores like a terrible encode, so a
+    sample that scores below the limit is scored again shifted up to
+    `align_frames` frames either way, and the best pairing counts."""
     scores: List[float] = []
     starts = sample_starts(ref_info.duration, cfg.sample_count, cfg.sample_seconds)
     with tempfile.TemporaryDirectory(prefix="quality_check-") as tmp:
         for i, start in enumerate(starts):
-            log_path = os.path.join(tmp, f"vmaf-{i}.json")
-            cmd = vmaf_command(ffmpeg, reference, distorted, start, cfg.sample_seconds,
-                               ref_info.width, ref_info.height, log_path, cfg.vmaf_threads)
             began = time.time()
-            try:
-                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800)
-            except (OSError, subprocess.TimeoutExpired) as e:
-                _log(log, f"sample {i + 1} at {start:.0f}s failed: {e}")
+            sample, err = _score_sample(ffmpeg, reference, distorted, start, ref_info, cfg, 0,
+                                        os.path.join(tmp, f"vmaf-{i}.json"))
+            if err:
+                _log(log, f"sample {i + 1} at {start:.0f}s failed: {err}")
                 continue
-            if res.returncode != 0:
-                _log(log, f"sample {i + 1} at {start:.0f}s failed: "
-                          f"{res.stderr.decode('utf-8', 'replace').strip()[-400:]}")
-                continue
-            try:
-                with open(log_path, "r", encoding="utf-8") as f:
-                    sample = parse_vmaf_log(f.read())
-            except OSError:
-                sample = []
+            best = 0
+            if sample and _mean(sample) < cfg.min_vmaf_mean:
+                for offset in align_offsets(cfg.align_frames):
+                    shifted, _ = _score_sample(ffmpeg, reference, distorted, start, ref_info, cfg, offset,
+                                               os.path.join(tmp, f"vmaf-{i}-{offset}.json"))
+                    if shifted and _mean(shifted) > _mean(sample):
+                        sample, best = shifted, offset
+                if best:
+                    _log(log, f"sample {i + 1} at {start:.0f}s lined up {best:+d} frame(s)")
             if sample:
-                _log(log, f"sample {i + 1} at {start:.0f}s: mean {sum(sample) / len(sample):.2f}, "
+                _log(log, f"sample {i + 1} at {start:.0f}s: mean {_mean(sample):.2f}, "
                           f"min {min(sample):.2f} ({len(sample)} frames, {time.time() - began:.0f}s)")
             scores.extend(sample)
     return scores
+
+
+def _score_sample(ffmpeg: str, reference: str, distorted: str, start: float, ref_info: MediaInfo,
+                  cfg: Config, offset: int, log_path: str) -> Tuple[List[float], str]:
+    """Per-frame VMAF of one sample at a frame offset, and an error message if it failed."""
+    cmd = vmaf_command(ffmpeg, reference, distorted, start, cfg.sample_seconds,
+                       ref_info.width, ref_info.height, log_path, cfg.vmaf_threads, offset)
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [], str(e)
+    if res.returncode != 0:
+        return [], res.stderr.decode("utf-8", "replace").strip()[-400:] or f"exit {res.returncode}"
+    try:
+        with open(log_path, "r", encoding="utf-8") as f:
+            return parse_vmaf_log(f.read()), ""
+    except OSError:
+        return [], ""
 
 
 def _log(log: Optional[List[str]], message: str) -> None:

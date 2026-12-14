@@ -608,32 +608,39 @@ def _run(cmd: List[str], timeout: float) -> Tuple[bool, str]:
 def score_bitrate(ffmpeg: str, file_in: str, info: VideoInfo, cfg: Config, kbps: int, work_dir: str,
                   log: Optional[List[str]] = None) -> Score:
     """Encode every sample at `kbps`, score it against the original, and judge the
-    pooled frames. A sample that fails to encode or score is left out."""
+    pooled frames. A sample that fails to encode or score is left out.
+
+    The samples go to a folder of their own under `work_dir`, created here: Unmanic
+    creates a task's cache folder only when it runs the task's first command, which
+    is after this probe, so `work_dir` may not exist yet."""
     scores: List[float] = []
-    for i, start in enumerate(sample_starts(info.duration, cfg.probe_samples, cfg.probe_seconds)):
-        sample = os.path.join(work_dir, f"probe-{kbps}-{i}.mkv")
-        log_path = os.path.join(work_dir, f"probe-{kbps}-{i}.json")
-        ok, err = _run(sample_encode_command(file_in, sample, cfg, kbps, start), 900)
-        if ok:
-            ok, err = _run(vmaf_command(ffmpeg, file_in, start, cfg.probe_seconds, sample, info.width,
-                                        info.height, log_path, cfg.vmaf_threads), 1800)
-        if not ok:
-            _log(log, f"sample {i + 1} at {kbps} kbps failed: {err}")
-            continue
-        try:
-            with open(log_path, "r", encoding="utf-8") as f:
-                scores.extend(parse_vmaf_log(f.read()))
-        except OSError:
-            pass
-        for path in (sample, log_path):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+    os.makedirs(work_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="vmaf-probe-", dir=work_dir) as tmp:
+        for i, start in enumerate(sample_starts(info.duration, cfg.probe_samples, cfg.probe_seconds)):
+            scores.extend(_score_sample(ffmpeg, file_in, info, cfg, kbps, i, start, tmp, log))
     score = judge(scores, cfg)
     _log(log, f"{kbps} kbps: VMAF mean {score.mean:.2f}, p5 {score.p5:.2f} over {score.frames} frames "
               f"-> {'pass' if score.passed else 'fail'}")
     return score
+
+
+def _score_sample(ffmpeg: str, file_in: str, info: VideoInfo, cfg: Config, kbps: int, i: int, start: float,
+                  tmp: str, log: Optional[List[str]]) -> List[float]:
+    """Per-frame VMAF of one probe sample, or [] if it could not be encoded or scored."""
+    sample = os.path.join(tmp, f"probe-{kbps}-{i}.mkv")
+    log_path = os.path.join(tmp, f"probe-{kbps}-{i}.json")
+    ok, err = _run(sample_encode_command(file_in, sample, cfg, kbps, start), 900)
+    if ok:
+        ok, err = _run(vmaf_command(ffmpeg, file_in, start, cfg.probe_seconds, sample, info.width,
+                                    info.height, log_path, cfg.vmaf_threads), 1800)
+    if not ok:
+        _log(log, f"sample {i + 1} at {kbps} kbps failed: {err}")
+        return []
+    try:
+        with open(log_path, "r", encoding="utf-8") as f:
+            return parse_vmaf_log(f.read())
+    except OSError:
+        return []
 
 
 def _log(log: Optional[List[str]], message: str) -> None:

@@ -331,3 +331,46 @@ class WorkerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProbeWorkDirTest(unittest.TestCase):
+    """Unmanic creates a task's cache folder only at its first command, after the probe."""
+
+    @staticmethod
+    def _fake_run(seen_dirs: List[str]) -> Any:
+        def run(cmd: List[str], timeout: float) -> Any:
+            if cmd[-1].endswith(".mkv"):  # sample encode: fails like ffmpeg when the folder is missing
+                folder = os.path.dirname(cmd[-1])
+                if not os.path.isdir(folder):
+                    return False, f"Error opening output {cmd[-1]}: No such file or directory"
+                seen_dirs.append(folder)
+                open(cmd[-1], "wb").close()
+                return True, ""
+            distorted = cmd[cmd.index("-i") + 1]
+            with open(distorted[:-4] + ".json", "w", encoding="utf-8") as f:
+                json.dump({"frames": [{"metrics": {"vmaf": 96.0}} for _ in range(240)]}, f)
+            return True, ""
+        return run
+
+    def test_missing_work_dir_is_created_and_samples_score(self) -> None:
+        seen: List[str] = []
+        with tempfile.TemporaryDirectory() as root:
+            work = os.path.join(root, "unmanic_file_conversion-abc")
+            with mock.patch.object(bs, "_run", side_effect=self._fake_run(seen)):
+                result = bs.score_bitrate("ffmpeg", EPISODE, video(), config(), 1600, work)
+            self.assertTrue(result.passed)
+            self.assertEqual(result.frames, 240 * config().probe_samples)
+            self.assertTrue(os.path.isdir(work))
+            # samples went to a folder of their own, cleaned up afterwards
+            self.assertTrue(seen)
+            self.assertTrue(all(os.path.dirname(d) == work for d in seen))
+            self.assertEqual(os.listdir(work), [])
+
+    def test_failed_samples_score_no_frames_and_fail(self) -> None:
+        log: List[str] = []
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.object(bs, "_run", return_value=(False, "boom")):
+                result = bs.score_bitrate("ffmpeg", EPISODE, video(), config(), 1600, root, log)
+        self.assertFalse(result.passed)
+        self.assertEqual(result.frames, 0)
+        self.assertTrue(any("failed: boom" in line for line in log))

@@ -550,3 +550,67 @@ class RunnerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AlignmentTest(unittest.TestCase):
+    """Each file is seeked on its own, so a sample can land a frame apart."""
+
+    def test_offset_zero_has_no_trim(self) -> None:
+        graph = qc.vmaf_command("f", "/r", "/d", 0.0, 10.0, 1920, 1080, "/x.json", 1)[-7]
+        self.assertNotIn("trim", graph)
+
+    def test_positive_offset_trims_the_reference(self) -> None:
+        cmd = qc.vmaf_command("f", "/r", "/d", 0.0, 10.0, 1920, 1080, "/x.json", 1, 2)
+        dis, ref = cmd[cmd.index("-lavfi") + 1].split(";")[:2]
+        self.assertIn("trim=start_frame=2", ref)
+        self.assertNotIn("trim", dis)
+
+    def test_negative_offset_trims_the_distorted(self) -> None:
+        cmd = qc.vmaf_command("f", "/r", "/d", 0.0, 10.0, 1920, 1080, "/x.json", 1, -1)
+        dis, ref = cmd[cmd.index("-lavfi") + 1].split(";")[:2]
+        self.assertIn("trim=start_frame=1", dis)
+        self.assertNotIn("trim", ref)
+
+    def test_offsets_nearest_first(self) -> None:
+        self.assertEqual(qc.align_offsets(2), [1, -1, 2, -2])
+        self.assertEqual(qc.align_offsets(0), [])
+
+    def test_setting_is_bounded(self) -> None:
+        self.assertEqual(config().align_frames, 2)
+        self.assertEqual(config(align_frames=-3).align_frames, 0)
+        self.assertEqual(config(align_frames=50).align_frames, 5)
+
+    def _measure(self, by_offset: Dict[int, float], **cfg: Any) -> Any:
+        calls: List[int] = []
+
+        def score(ffmpeg: str, reference: str, distorted: str, start: float, ref_info: qc.MediaInfo,
+                  c: qc.Config, offset: int, log_path: str) -> Any:
+            calls.append(offset)
+            return [by_offset.get(offset, 30.0)] * 10, ""
+
+        log: List[str] = []
+        with mock.patch.object(qc, "_score_sample", side_effect=score):
+            scores = qc.measure("ffmpeg", "/r", "/d", media(), config(sample_count=1, **cfg), log)
+        return scores, calls, log
+
+    def test_low_sample_is_lined_up(self) -> None:
+        scores, calls, log = self._measure({0: 79.0, 1: 95.0})
+        self.assertEqual(scores, [95.0] * 10)
+        self.assertEqual(calls, [0, 1, -1, 2, -2])
+        self.assertTrue(any("lined up +1" in line for line in log))
+
+    def test_good_sample_is_not_searched(self) -> None:
+        scores, calls, _ = self._measure({0: 95.0})
+        self.assertEqual(scores, [95.0] * 10)
+        self.assertEqual(calls, [0])
+
+    def test_a_truly_bad_sample_stays_bad(self) -> None:
+        scores, calls, log = self._measure({0: 79.0})
+        self.assertEqual(scores, [79.0] * 10)
+        self.assertEqual(len(calls), 5)
+        self.assertFalse(any("lined up" in line for line in log))
+
+    def test_search_off(self) -> None:
+        scores, calls, _ = self._measure({0: 79.0, 1: 95.0}, align_frames=0)
+        self.assertEqual(scores, [79.0] * 10)
+        self.assertEqual(calls, [0])

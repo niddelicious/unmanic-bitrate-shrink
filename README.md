@@ -159,6 +159,7 @@ did. It runs **after** Bitrate Shrink in the Worker and Post-processor flows.
 | Samples | 8 x 10 s | spread over the middle 90% of the file; about a minute per 1080p episode on the CPU |
 | Pass | mean >= 93, 5th percentile >= 85 | pooled over every sampled frame; keep them equal to Bitrate Shrink's |
 | Retry | +25% bitrate, once | re-encoded from the original; skipped if it would save less than 20% |
+| Alignment | 2 frames | a low sample is re-scored shifted up to this many frames either way; 0 = off |
 | Trust | 3 comfortable passes, then every 5th episode | per release; "comfortable" = both scores 2 points above the limits |
 
 #### How it decides
@@ -168,7 +169,10 @@ did. It runs **after** Bitrate Shrink in the Worker and Post-processor flows.
    depth, encoder, source bitrate within 10%). A new or untrusted release is always measured; a trusted one only every
    5th episode. `history.sqlite` holds only these pass counts and a log of every check. It stores no bitrates: the one
    memory of bitrates is Bitrate Shrink's presets.
-3. **Measure:** each sample is scored with `libvmaf` (model `vmaf_v0.6.1`), frames paired by index.
+3. **Measure:** each sample is scored with `libvmaf` (model `vmaf_v0.6.1`), frames paired by index. Each file is
+   seeked on its own, so late in a long episode a sample can land one frame apart in the two files, which scores like
+   a ruined encode (mean around 80, single frames near 25). A sample under the mean limit is therefore scored again
+   shifted up to 2 frames either way (setting *Frames to search*), and the best pairing counts.
 4. **Fail:** re-encode once from the original at +25%, and raise Bitrate Shrink's preset for that release to the same
    bitrate, so its next episodes start there. If the retry fails too (or no sample could be scored), the task's result
    becomes the original and the post-processor copies nothing over it. Bitrate Shrink then sees no saving and

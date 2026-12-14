@@ -11,5 +11,5 @@
         "on_postprocessor_file_movement": 60
     },
     "tags": "video,ffmpeg,vmaf,quality,hevc",
-    "version": "0.2.0"
+    "version": "0.2.1"
 }
