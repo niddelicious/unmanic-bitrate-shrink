@@ -3,8 +3,8 @@
         "id": "repository.niddelicious",
         "name": "niddelicious Unmanic plugins",
         "icon": "",
-        "repo_data_directory": "https://git.nidde.nu/Python/unmanic-bitrate-shrink/raw/branch/repo/",
-        "repo_data_url": "https://git.nidde.nu/Python/unmanic-bitrate-shrink/raw/branch/repo/repo.json"
+        "repo_data_directory": "https://raw.githubusercontent.com/niddelicious/unmanic-bitrate-shrink/repo/",
+        "repo_data_url": "https://raw.githubusercontent.com/niddelicious/unmanic-bitrate-shrink/repo/repo.json"
     },
     "plugins": [
         {
