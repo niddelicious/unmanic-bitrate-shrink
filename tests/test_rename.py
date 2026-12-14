@@ -111,7 +111,9 @@ class PostprocessorRenameTest(unittest.TestCase):
         with open(self.cache, "wb") as f:
             f.write(b"x" * 400)
         open(os.path.join(self.dir, "Show - S01E01 [x264].en.srt"), "w").close()
-        self.patches = [mock.patch.object(bs, "_state_file", return_value=os.path.join(self.tmp.name, "rejected.json"))]
+        self.patches = [mock.patch.object(bs, "_state_file", return_value=os.path.join(self.tmp.name, "rejected.json")),
+                        mock.patch.object(bs, "_converted_file",
+                                          return_value=os.path.join(self.tmp.name, "converted.json"))]
         for p in self.patches:
             p.start()
 

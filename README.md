@@ -111,6 +111,13 @@ Width counts as well as height, so cropped widescreen (e.g. 1920x800) uses the 1
    name, and Unmanic removes the original (only the library's link if it is hardlinked). Sonarr sees the change at
    its next rescan of the show.
 
+7. **Never twice:** every file this flow writes is recorded in `converted.json` (output path -> bitrate, encoder,
+   preset group, why that bitrate, source path and size, new size, date) and tagged inside the file
+   (`BITRATE_SHRINK`, a JSON value in the MKV/MP4 metadata; Quality Check's retries are tagged too). The file test and
+   the worker skip a file that is in `converted.json` at the same size, or that carries the tag, so a conversion is
+   never converted again, even after Sonarr renames or moves it. To convert one again anyway, remove its entry and
+   strip the tag (`mkvpropedit file.mkv --tags global:`).
+
 Files shorter than 60 seconds (samples, extras) are ignored. Every threshold is configurable in the plugin settings.
 
 ##### Hardlinks and seeding

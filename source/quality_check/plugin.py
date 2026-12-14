@@ -814,7 +814,10 @@ def build_command(file_in: str, file_out: str, cfg: Config, kbps: int) -> List[s
         cmd += ["-c:v:0", "hevc_nvenc", "-preset", cfg.nvenc_preset, "-tune", "hq",
                 "-rc", "vbr", "-spatial_aq", "1", *rate]
     if ext in (".mp4", ".m4v"):
-        cmd += ["-tag:v:0", "hvc1", "-movflags", "+faststart"]
+        cmd += ["-tag:v:0", "hvc1", "-movflags", "+faststart+use_metadata_tags"]
+    # Bitrate Shrink's tag: marks the file as an output of this flow, so it is never converted again.
+    tag = json.dumps({"plugin": "quality_check retry", "kbps": kbps, "encoder": cfg.encoder}, separators=(",", ":"))
+    cmd += ["-metadata", f"BITRATE_SHRINK={tag}"]
     cmd += ["-max_muxing_queue_size", "4096", file_out]
     return cmd
 

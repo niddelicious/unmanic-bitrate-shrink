@@ -71,6 +71,10 @@ BTBN_URL = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpe
 # ffmpeg builds that may already have libvmaf, tried before the plugin's own download.
 KNOWN_FFMPEGS: Tuple[str, ...] = ("ffmpeg", "/usr/lib/btbn-ffmpeg/bin/ffmpeg")
 MEMORY_FILE = "bitrate_presets.json"
+# Every file this flow writes is recorded here, with the settings it was made with.
+CONVERTED_FILE = "converted.json"
+# ...and tagged, so a conversion is recognised even after Sonarr renames or moves it.
+OUTPUT_TAG = "BITRATE_SHRINK"
 
 DEFAULTS: Dict[str, Any] = {
     "target_kbps_720": 1200,
@@ -327,6 +331,62 @@ def _remember_rejected(path: str, size: int) -> None:
     os.replace(tmp, _state_file())
 
 
+def plugin_version() -> str:
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "info.json"), "r", encoding="utf-8") as f:
+            return str(json.load(f).get("version", "?"))
+    except (OSError, ValueError, AttributeError):
+        return "?"
+
+
+def _converted_file() -> str:
+    return os.path.join(profile_dir(), CONVERTED_FILE)
+
+
+def load_converted() -> Dict[str, JsonDict]:
+    """{output path: record} of every file this flow has written."""
+    try:
+        with open(_converted_file(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+
+
+def remember_converted(path: str, record: JsonDict) -> None:
+    data = load_converted()
+    data[path] = record
+    tmp = _converted_file() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(tmp, _converted_file())
+
+
+def output_tag(raw: Optional[JsonDict]) -> Optional[JsonDict]:
+    """The settings a file was converted with, from its BITRATE_SHRINK tag, or None
+    if this flow did not write it."""
+    tags = ((raw or {}).get("format") or {}).get("tags") or {}
+    for key, value in tags.items() if isinstance(tags, dict) else []:
+        if str(key).upper() == OUTPUT_TAG:
+            try:
+                parsed = json.loads(str(value))
+            except ValueError:
+                return {"tag": str(value)}
+            return parsed if isinstance(parsed, dict) else {"tag": str(value)}
+    return None
+
+
+def converted_reason(path: str, size: int, raw: Optional[JsonDict]) -> Optional[str]:
+    """Why a file is an output of this flow (so it must not be converted again), or None."""
+    record = load_converted().get(path)
+    if record is not None and record.get("size") == size:
+        return f"Already converted by this flow at {record.get('kbps', record.get('video_kbps', '?'))} kbps"
+    tag = output_tag(raw)
+    if tag is not None:
+        return f"Already converted by this flow at {tag.get('kbps', '?')} kbps (tagged)"
+    return None
+
+
 # --------------------------------------------------------------------------
 # Probing and the bitrate rule
 # --------------------------------------------------------------------------
@@ -469,7 +529,8 @@ def video_codec_args(cfg: Config, target_kbps: int) -> List[str]:
             "-rc", "vbr", "-spatial_aq", "1", *rate]
 
 
-def build_command(file_in: str, file_out: str, cfg: Config, target_kbps: int) -> List[str]:
+def build_command(file_in: str, file_out: str, cfg: Config, target_kbps: int,
+                  tag: Optional[str] = None) -> List[str]:
     ext = os.path.splitext(file_out)[1].lower()
     cmd: List[str] = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "info", "-stats", "-y"]
     cmd += _decode_args(cfg)
@@ -480,7 +541,9 @@ def build_command(file_in: str, file_out: str, cfg: Config, target_kbps: int) ->
     cmd += video_codec_args(cfg, target_kbps)
 
     if ext in (".mp4", ".m4v"):
-        cmd += ["-tag:v:0", "hvc1", "-movflags", "+faststart"]
+        cmd += ["-tag:v:0", "hvc1", "-movflags", "+faststart+use_metadata_tags"]
+    if tag:
+        cmd += ["-metadata", f"{OUTPUT_TAG}={tag}"]
     cmd += ["-max_muxing_queue_size", "4096", file_out]
     return cmd
 
@@ -904,6 +967,12 @@ def on_library_management_file_test(data: RunnerData, **kwargs: Any) -> RunnerDa
     if raw and "ffprobe" not in shared:
         shared["ffprobe"] = raw
 
+    done = converted_reason(path, size_now, raw)
+    if done:
+        data["add_file_to_pending_tasks"] = False
+        issues.append({"id": "bitrate_shrink", "message": f"{done}: '{path}'"})
+        return data
+
     decision = decide(analyse(raw), cfg)
     data["add_file_to_pending_tasks"] = decision.process
     if decision.process:
@@ -926,7 +995,11 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
         log.append(f"bitrate_shrink: skipping, {linked}")
         return data
 
-    info = analyse(probe(file_in))
+    raw = probe(file_in)
+    if output_tag(raw) is not None:
+        log.append("bitrate_shrink: skipping, already converted by this flow (tagged)\n")
+        return data
+    info = analyse(raw)
     decision = decide(info, cfg)
     if info is None or not decision.process:
         log.append(f"bitrate_shrink: skipping, {decision.reason}")
@@ -939,7 +1012,11 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
         return data
 
     data["file_out"] = os.path.splitext(data["file_out"])[0] + output_extension(original_path)
-    data["exec_command"] = build_command(file_in, data["file_out"], cfg, choice.kbps)
+    tag = json.dumps({"plugin": f"bitrate_shrink {plugin_version()}", "kbps": choice.kbps,
+                      "encoder": cfg.encoder, "source_kbps": int(info.video_bps / 1000),
+                      "group": release_group(original_path, info, cfg), "why": choice.reason},
+                     separators=(",", ":"))
+    data["exec_command"] = build_command(file_in, data["file_out"], cfg, choice.kbps, tag)
     log.append(f"bitrate_shrink: {decision.reason}; {choice.reason}; "
                f"encoding with {cfg.encoder} at {choice.kbps} kbps\n")
     return data
@@ -973,8 +1050,9 @@ def on_postprocessor_file_movement(data: RunnerData, **kwargs: Any) -> RunnerDat
     logger.info("Replacing '%s': %.0f MB -> %.0f MB", source, old_size / 1e6, new_size / 1e6)
     destination: str = data.get("file_out") or source
     renamed = None
+    new_raw = probe(new_file)
+    new_info = analyse(new_raw)
     if cfg.rename_codec_tag:
-        new_info = analyse(probe(new_file))
         resolution = resolution_label(new_info.width, new_info.height) if new_info else None
         renamed = simple_name(destination, cfg.encoder, resolution)
     if renamed and not os.path.exists(renamed):
@@ -990,6 +1068,15 @@ def on_postprocessor_file_movement(data: RunnerData, **kwargs: Any) -> RunnerDat
                 os.rename(old, new)
             except OSError as e:
                 logger.warning("Could not rename '%s': %s", old, e)
+    output = data["file_out"] if data.get("copy_file") and not data.get("run_default_file_copy") else destination
+    record: JsonDict = {"video_kbps": int(new_info.video_bps / 1000) if new_info else 0}
+    record.update(output_tag(new_raw) or {})
+    record.update({"size": new_size, "source": source, "source_size": old_size,
+                   "date": time.strftime("%Y-%m-%d %H:%M:%S")})
+    try:
+        remember_converted(output, record)
+    except OSError as e:
+        logger.warning("Could not record '%s' as converted: %s", output, e)
     return data
 
 

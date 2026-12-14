@@ -51,7 +51,7 @@ METADATA_PREFIXES = ("description.", "changelog.", "icon.", "fanart.")
 FORBIDDEN = ("site-packages", "settings.json", "requirements.txt")
 SKIP_DIRS = {"__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache"}
 SKIP_SUFFIXES = (".pyc", ".pyo", ".csv", ".tmp")
-SKIP_NAMES = {"rejected.json", "bitrate_memory.json", "bitrate_presets.json", "history.sqlite"}
+SKIP_NAMES = {"rejected.json", "bitrate_memory.json", "bitrate_presets.json", "history.sqlite", "converted.json"}
 ZIP_DATE = (1980, 1, 1, 0, 0, 0)  # fixed timestamps, so the same source gives the same zip
 
 
