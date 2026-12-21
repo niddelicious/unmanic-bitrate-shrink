@@ -31,6 +31,9 @@ python3 /config/.unmanic/plugins/bitrate_shrink/plugin.py --backfill-sizes /conf
 python3 /config/.unmanic/plugins/bitrate_shrink/plugin.py --space-saved --profile /config/.unmanic/userdata/bitrate_shrink
 ```
 
+9. **Progress:** the panel starts with Unmanic's queued and completed tasks and a progress bar (read from Unmanic's own API by the page, refreshed every 30 s).
+10. **Skipped:** the panel ends with every file left alone right now, counted per reason (hardlinked, tried before, already converted, within target, 4K, too short, audio saving too small, no VMAF pass, ...) with the latest 50 files per reason. Kept in `skipped.db`; also `plugin.py --skipped --profile /config/.unmanic/userdata/bitrate_shrink`.
+
 The probe needs an ffmpeg with libvmaf. The one in the Unmanic image has none, so a static build is downloaded once (shared with Quality Check). Without one, the fixed tier target is used.
 
 Enable it in all three stages of the library's plugin flow.
