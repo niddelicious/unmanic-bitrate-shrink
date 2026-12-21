@@ -87,6 +87,10 @@ Width counts as well as height, so cropped widescreen (e.g. 1920x800) uses the 1
 #### How it decides
 
 1. **File test:** a file is queued only if its video bitrate is above its tier's target plus a leeway (default 30%), so nothing is re-encoded to save a few MB. 4K files are skipped by default: re-encoding can drop HDR / Dolby Vision, and there are few of them. The video bitrate is the stream's own bitrate or MKV `BPS` tag, or else total minus audio. Missing audio bitrates are estimated at 64 kbps per channel.
+   - **Whole-file ceiling (audio):** a file whose video is within the leeway is still queued when the **whole file** is
+     above the tier target plus one re-encoded audio track (2192 kbps, about 1 GB/h, for stereo; 2384 kbps, about
+     1.1 GB/h, for surround at 1080p) **and** re-encoding its audio alone would save at least 20%. Such a job copies the
+     video (no VMAF probe) and only re-encodes the audio.
 2. **Pick the bitrate, before encoding:** if the file matches a **preset** (step 3), its bitrate is used straight away.
    Otherwise a **VMAF probe** runs: 6 samples of 10 s are encoded at a ladder of bitrates (50/65/80/100/125% of the
    tier target, without rungs that would save less than 20% against the source) and scored with VMAF against the
@@ -97,12 +101,17 @@ Width counts as well as height, so cropped widescreen (e.g. 1920x800) uses the 1
    whose source bitrate is within 10% (`preset_tolerance_percent`) of a preset reuses it; the closest preset wins.
    Anything else is probed and **added** as a new preset, so one show holds one preset per kind of release. Presets are
    never replaced; the only change ever made to one is Quality Check raising its bitrate after a failed full encode.
-   Audio isn't part of the grouping: it is copied and doesn't affect the video bitrate. Different VMAF limits or a
+   Audio isn't part of the grouping: it doesn't affect the video bitrate. Different VMAF limits or a
    different tier target probe again. Delete a preset to force a new probe. Without an ffmpeg with libvmaf (see
    [Quality Check](#ffmpeg-with-libvmaf)), the fixed tier target is used.
 4. **Worker:** one full encode of the first video stream to HEVC at that bitrate, with `hevc_nvenc` (NVIDIA GPU, default)
-   or `libx265` (CPU). Audio, subtitles and attachments are copied untouched. MKV and MP4 keep their container; anything
+   or `libx265` (CPU). Subtitles and attachments are copied untouched. MKV and MP4 keep their container; anything
    else becomes MKV.
+   **Audio** (`audio_reencode`, on by default) keeps each track's channel layout: stereo and mono above 192 kbps go to
+   **AAC 192 kbps**, surround above 384 kbps to **E-AC3 384 kbps** (7.1 is folded to 5.1, the most ffmpeg's E-AC3
+   encoder takes). Lossless tracks (TrueHD, DTS-HD MA, FLAC, PCM, ALAC) are **always** re-encoded. Tracks at or just
+   above their target (within 10%) and lossy tracks without a known bitrate are copied. The plan per track is in the
+   worker log and in the file's `BITRATE_SHRINK` tag (`"audio": ["eac3 384", "copy"]`).
 5. **Post-processor:** the original is replaced only if the new file is at least 20% smaller. Otherwise the original
    stays, and the file is remembered (`rejected.json`) so it is not queued again unless its size changes.
 6. **Rename** (`rename_codec_tag`, on by default): when the original is replaced, the file is renamed to show and

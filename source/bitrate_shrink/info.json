@@ -1,7 +1,7 @@
 {
     "author": "niddelicious",
     "compatibility": [2],
-    "description": "Re-encode video above a per-resolution target (720p 1.2, 1080p 2 Mbps, +30%; 4K skipped by default) to HEVC. A VMAF probe on samples picks the cheapest bitrate that still looks the same (remembered per release), and the result is kept only if it saves at least 20%.",
+    "description": "Re-encode video above a per-resolution target (720p 1.2, 1080p 2 Mbps, +30%; 4K skipped by default) to HEVC. A VMAF probe on samples picks the cheapest bitrate that still looks the same (remembered per release), and the result is kept only if it saves at least 20%. Audio above 192 kbps stereo / 384 kbps surround (and every lossless track) goes to AAC / E-AC3, and files over the whole-file ceiling (~1 GB/h) are shrunk by their audio alone.",
     "icon": "",
     "id": "bitrate_shrink",
     "name": "Bitrate Shrink (HEVC, keep only if smaller)",
@@ -11,6 +11,6 @@
         "on_worker_process": 50,
         "on_postprocessor_file_movement": 50
     },
-    "tags": "video,ffmpeg,hevc,nvenc,vmaf,library file test",
-    "version": "0.11.0"
+    "tags": "video,audio,ffmpeg,hevc,nvenc,vmaf,eac3,aac,library file test",
+    "version": "0.12.0"
 }

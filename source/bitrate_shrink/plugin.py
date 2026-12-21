@@ -15,7 +15,15 @@ Rule (defaults):
   * file test : video bitrate > tier target * 1.30; 4K files are skipped
                 (re-encoding can drop HDR / Dolby Vision, and 4K files are few)
   * worker    : HEVC (hevc_nvenc on the GPU, or libx265 on the CPU) at the tier target,
-                audio / subtitles / attachments copied untouched
+                subtitles / attachments copied untouched
+  * audio     : each track keeps its channel layout. Stereo (and mono) above 192 kbps goes to
+                AAC 192 kbps, surround above 384 kbps to E-AC3 384 kbps (7.1 is folded to 5.1:
+                ffmpeg's E-AC3 encoder stops at 6 channels). Lossless tracks (TrueHD, DTS-HD MA,
+                FLAC, PCM, ...) are always re-encoded; anything else is copied.
+  * whole file: a file whose video is within the leeway is still queued when the WHOLE file
+                is above the ceiling (tier target + 192 kbps stereo / + 384 kbps surround:
+                about 1 GB/h stereo, 1.1 GB/h surround at 1080p) and re-encoding its audio
+                alone (video copied) would save at least min_saving_percent.
   * post-proc : replace the original only if the new file is <= 80% of its size;
                 otherwise keep the original and remember it so it is not retried.
   * VMAF probe: before the full encode, a few 10 s samples are encoded at a ladder of
@@ -109,7 +117,18 @@ DEFAULTS: Dict[str, Any] = {
     "vmaf_ffmpeg_path": "",
     "download_ffmpeg": True,
     "ffmpeg_download_url": BTBN_URL,
+    "audio_reencode": True,
+    "audio_kbps_stereo": 192,
+    "audio_kbps_surround": 384,
 }
+
+# Audio codecs that are always lossless; DTS is lossless only as DTS-HD MA (its profile).
+LOSSLESS_AUDIO: frozenset[str] = frozenset({"truehd", "mlp", "flac", "alac", "wavpack", "ape", "tta", "tak"})
+# A track measured this little above its target is still copied: MKV BPS tags and VBR
+# encoders wobble, and re-encoding a 195 kbps AAC to 192 only loses quality.
+AUDIO_COPY_MARGIN: float = 1.10
+# ffmpeg's eac3 (and ac3) encoder takes at most 6 channels (5.1).
+EAC3_MAX_CHANNELS: int = 6
 
 
 # --------------------------------------------------------------------------
@@ -161,6 +180,9 @@ class Config:
     vmaf_ffmpeg_path: str
     download_ffmpeg: bool
     ffmpeg_download_url: str
+    audio_reencode: bool = True
+    audio_kbps_stereo: int = 192
+    audio_kbps_surround: int = 384
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> "Config":
@@ -195,6 +217,9 @@ class Config:
             vmaf_ffmpeg_path=str(raw.get("vmaf_ffmpeg_path") or "").strip(),
             download_ffmpeg=_bool(get("download_ffmpeg")),
             ffmpeg_download_url=str(get("ffmpeg_download_url")).strip(),
+            audio_reencode=_bool(get("audio_reencode")),
+            audio_kbps_stereo=max(int(_num(get("audio_kbps_stereo"))), 32),
+            audio_kbps_surround=max(int(_num(get("audio_kbps_surround"))), 64),
         )
 
     def target_for(self, tier: Tier) -> int:
@@ -204,6 +229,77 @@ class Config:
         """The absolute most a file of this tier is ever encoded at (3000 kbps for 1080p
         by default), whatever a preset or Quality Check says."""
         return int(target_kbps * self.max_percent_of_target / 100)
+
+    def audio_target_for(self, channels: int) -> int:
+        """kbps a re-encoded track of this many channels gets: stereo or surround."""
+        return self.audio_kbps_surround if channels > 2 else self.audio_kbps_stereo
+
+
+@dataclass(frozen=True)
+class AudioTrack:
+    codec: str
+    profile: str
+    channels: int        # 0 = unknown
+    bps: float           # 0 = unknown (no bitrate in the container)
+
+    @property
+    def lossless(self) -> bool:
+        codec = self.codec.lower()
+        if codec in LOSSLESS_AUDIO or codec.startswith("pcm_"):
+            return True
+        return codec == "dts" and "MA" in self.profile.upper().replace("-", " ").split()
+
+    @property
+    def surround(self) -> bool:
+        return self.channels > 2
+
+
+@dataclass(frozen=True)
+class AudioAction:
+    """What happens to one audio track: copied (codec "copy") or re-encoded."""
+    codec: str           # "copy", "aac" or "eac3"
+    kbps: int = 0        # bitrate of the re-encode
+    channels: int = 0    # >0: fold down to this many channels
+    reason: str = ""
+
+    @property
+    def copy(self) -> bool:
+        return self.codec == "copy"
+
+    def label(self) -> str:
+        if self.copy:
+            return "copy"
+        return f"{self.codec} {self.kbps}" + (f" {self.channels}ch" if self.channels else "")
+
+
+def plan_audio_track(track: AudioTrack, cfg: Config) -> AudioAction:
+    """Copy a track already at or below its target, re-encode anything above it and
+    every lossless track. Unknown bitrates are copied: nothing to judge them by."""
+    if not cfg.audio_reencode:
+        return AudioAction("copy", reason="audio re-encode off")
+    target = cfg.audio_target_for(track.channels)
+    codec = "eac3" if track.surround else "aac"
+    fold = EAC3_MAX_CHANNELS if codec == "eac3" and track.channels > EAC3_MAX_CHANNELS else 0
+    if track.lossless:
+        return AudioAction(codec, target, fold, f"lossless {track.codec}")
+    if not track.bps:
+        return AudioAction("copy", reason=f"{track.codec} bitrate unknown")
+    if track.bps <= target * 1000 * AUDIO_COPY_MARGIN:
+        return AudioAction("copy", reason=f"{track.codec} {track.bps / 1000:.0f} kbps is within {target} kbps")
+    return AudioAction(codec, target, fold, f"{track.codec} {track.bps / 1000:.0f} kbps is above {target} kbps")
+
+
+def plan_audio(tracks: Sequence[AudioTrack], cfg: Config) -> List[AudioAction]:
+    return [plan_audio_track(t, cfg) for t in tracks]
+
+
+def _track_bps(track: AudioTrack) -> float:
+    return track.bps or float(AUDIO_BPS_PER_CHANNEL_GUESS * (track.channels or 2))
+
+
+def audio_bps_after(tracks: Sequence[AudioTrack], plan: Sequence[AudioAction]) -> float:
+    """Audio bitrate of the new file: re-encoded tracks at their target, the rest as now."""
+    return sum(_track_bps(t) if a.copy else a.kbps * 1000.0 for t, a in zip(tracks, plan))
 
 
 @dataclass(frozen=True)
@@ -219,6 +315,11 @@ class VideoInfo:
     video_bps: float
     bitrate_source: str  # where video_bps came from
     fps: float = 0.0     # 0 = unknown
+    audio: Tuple[AudioTrack, ...] = ()
+
+    @property
+    def surround(self) -> bool:
+        return any(t.surround for t in self.audio)
 
     @property
     def tier(self) -> Tier:
@@ -240,6 +341,7 @@ class Decision:
     process: bool
     reason: str
     target_kbps: int = 0
+    encode_video: bool = True  # False: only the audio is re-encoded, the video is copied
 
 
 # --------------------------------------------------------------------------
@@ -291,6 +393,9 @@ try:
                 "preset_tolerance_percent": {"label": "VMAF probe: reuse a show's preset for sources within this much of its source bitrate (%); further off gets a new probe and preset"},
                 "max_percent_of_target": {"label": "Ceiling: never encode above this % of the tier target (150% = 3000 kbps for 1080p); Quality Check can't raise past it either"},
                 "probe_ladder": {"label": "VMAF probe: bitrates to try, as % of the tier target (comma-separated)"},
+                "audio_reencode": {"label": "Re-encode audio above its target (and every lossless track: TrueHD, DTS-HD MA, FLAC, PCM), and queue files whose whole size is above the tier target + audio target even when the video is fine"},
+                "audio_kbps_stereo": {"label": "Audio: stereo and mono tracks above this go to AAC at this bitrate (kbps)"},
+                "audio_kbps_surround": {"label": "Audio: surround tracks above this go to E-AC3 at this bitrate (kbps), channel layout kept (7.1 folds to 5.1)"},
                 "vmaf_threads": {"label": "VMAF probe: CPU threads (0 = all)"},
                 "vmaf_ffmpeg_path": {"label": "VMAF probe: ffmpeg with libvmaf (empty = find or download one)"},
                 "download_ffmpeg": {"label": "VMAF probe: download a static ffmpeg with libvmaf if none is found"},
@@ -680,8 +785,13 @@ def analyse(info: Optional[JsonDict]) -> Optional[VideoInfo]:
 
     audio_bps = 0.0
     audio_estimated = False
+    tracks: List[AudioTrack] = []
     for a in (s for s in streams if s.get("codec_type") == "audio"):
         bps = _stream_bps(a)
+        if total_bps and bps > total_bps * 1.02:
+            bps = 0.0  # impossible: a stale stats tag copied from an earlier source
+        tracks.append(AudioTrack(codec=str(a.get("codec_name") or ""), profile=str(a.get("profile") or ""),
+                                 channels=int(_num(a.get("channels"))), bps=bps))
         if not bps:  # no bitrate in the container: guess per channel
             bps = float(AUDIO_BPS_PER_CHANNEL_GUESS * (int(_num(a.get("channels"))) or 2))
             audio_estimated = True
@@ -709,6 +819,7 @@ def analyse(info: Optional[JsonDict]) -> Optional[VideoInfo]:
         video_bps=video_bps,
         bitrate_source=source,
         fps=frame_rate(v),
+        audio=tuple(tracks),
     )
 
 
@@ -745,13 +856,48 @@ def decide(info: Optional[VideoInfo], cfg: Config) -> Decision:
     target = cfg.target_for(info.tier)
     threshold = target * 1000 * (1 + cfg.leeway_percent / 100)
     summary = f"video {info.video_bps / 1000:.0f} kbps"
-    if info.video_bps <= threshold:
-        return Decision(False, f"{summary} is within {threshold / 1000:.0f} kbps ({info.tier_label} tier)", target)
-    return Decision(True, f"{summary} is above {threshold / 1000:.0f} kbps ({info.tier_label} tier)", target)
+    if info.video_bps > threshold:
+        return Decision(True, f"{summary} is above {threshold / 1000:.0f} kbps ({info.tier_label} tier)", target)
+    within = f"{summary} is within {threshold / 1000:.0f} kbps ({info.tier_label} tier)"
+
+    # The video is fine; the whole file may still be too big because of its audio.
+    ceiling = file_ceiling_kbps(info, cfg, target)
+    total = info.total_bps / 1000
+    if not cfg.audio_reencode or total <= ceiling:
+        return Decision(False, f"{within}, whole file {total:.0f} kbps is within {ceiling} kbps", target)
+    plan = plan_audio(info.audio, cfg)
+    if all(a.copy for a in plan):
+        return Decision(False, f"{within}, whole file {total:.0f} kbps is above {ceiling} kbps "
+                               "but no audio track is worth re-encoding", target)
+    saving = 100 * (1 - estimated_new_bps(info, 0, plan) / info.total_bps)
+    if saving < cfg.min_saving_percent:
+        return Decision(False, f"{within}, whole file {total:.0f} kbps is above {ceiling} kbps "
+                               f"but re-encoding the audio saves only ~{saving:.0f}%", target)
+    return Decision(True, f"{within}, but the whole file {total:.0f} kbps is above {ceiling} kbps: "
+                          f"re-encoding the audio saves ~{saving:.0f}%", target, encode_video=False)
 
 
-def estimated_new_size(info: VideoInfo, target_kbps: int) -> float:
-    return (target_kbps * 1000 + info.audio_bps) * info.duration / 8
+def file_ceiling_kbps(info: VideoInfo, cfg: Config, target_kbps: int) -> int:
+    """Most a whole file should take: the tier target plus one re-encoded track, so
+    2192 kbps (~1 GB/h) for stereo and 2384 kbps (~1.1 GB/h) for surround at 1080p."""
+    if not info.audio:
+        return target_kbps
+    return target_kbps + cfg.audio_target_for(max(t.channels for t in info.audio))
+
+
+def estimated_new_bps(info: VideoInfo, video_kbps: int, plan: Sequence[AudioAction]) -> float:
+    """Whole-file bitrate after the job: the video at `video_kbps` (0 = copied), the audio
+    as planned, and everything else (subtitles, container overhead) as now."""
+    other = max(info.total_bps - info.video_bps - info.audio_bps, 0.0)
+    video = video_kbps * 1000.0 if video_kbps else info.video_bps
+    return video + audio_bps_after(info.audio, plan) + other
+
+
+def estimated_new_size(info: VideoInfo, target_kbps: int, cfg: Optional[Config] = None) -> float:
+    plan = plan_audio(info.audio, cfg) if cfg is not None else [AudioAction("copy")] * len(info.audio)
+    audio = audio_bps_after(info.audio, plan) if info.audio else info.audio_bps
+    video = target_kbps * 1000.0 if target_kbps else info.video_bps
+    return (video + audio) * info.duration / 8
 
 
 # --------------------------------------------------------------------------
@@ -793,20 +939,43 @@ def clear_stats_args() -> List[str]:
     return args
 
 
+def audio_codec_args(plan: Sequence[AudioAction]) -> List[str]:
+    """Per-track encoder args for the re-encoded audio tracks (the rest stay `-c copy`),
+    with the source's stale statistics tags cleared on them."""
+    args: List[str] = []
+    for i, action in enumerate(plan):
+        if action.copy:
+            continue
+        args += [f"-c:a:{i}", action.codec, f"-b:a:{i}", f"{action.kbps}k"]
+        if action.channels:
+            args += [f"-ac:a:{i}", str(action.channels)]
+        for key in STATS_TAGS:
+            for name in (key, f"{key}-eng"):
+                args += [f"-metadata:s:a:{i}", f"{name}="]
+    return args
+
+
 def build_command(file_in: str, file_out: str, cfg: Config, target_kbps: int,
-                  tag: Optional[str] = None) -> List[str]:
+                  tag: Optional[str] = None, audio: Sequence[AudioAction] = ()) -> List[str]:
+    """The full job. `target_kbps` 0 copies the video (an audio-only job); `audio` holds
+    one action per audio track of the input, in order (empty = copy them all)."""
     ext = os.path.splitext(file_out)[1].lower()
     cmd: List[str] = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "info", "-stats", "-y"]
-    cmd += _decode_args(cfg)
+    if target_kbps:
+        cmd += _decode_args(cfg)
     cmd += ["-i", file_in, "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"]
     if ext == ".mkv":
         cmd += ["-map", "0:t?"]
     cmd += ["-c", "copy"]
-    cmd += video_codec_args(cfg, target_kbps)
-    cmd += clear_stats_args()
+    if target_kbps:
+        cmd += video_codec_args(cfg, target_kbps)
+        cmd += clear_stats_args()
+    cmd += audio_codec_args(audio)
 
-    if ext in (".mp4", ".m4v"):
+    if ext in (".mp4", ".m4v") and target_kbps:
         cmd += ["-tag:v:0", "hvc1", "-movflags", "+faststart+use_metadata_tags"]
+    elif ext in (".mp4", ".m4v"):
+        cmd += ["-movflags", "+faststart+use_metadata_tags"]
     if tag:
         cmd += ["-metadata", f"{OUTPUT_TAG}={tag}"]
     cmd += ["-max_muxing_queue_size", "4096", file_out]
@@ -1273,20 +1442,33 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
         log.append(f"bitrate_shrink: skipping, {decision.reason}")
         return data
 
-    work_dir = os.path.dirname(os.path.abspath(data["file_out"]))
-    choice = choose_bitrate(original_path, info, cfg, decision.target_kbps, work_dir, log, source_file=file_in)
-    if not choice.kbps:
-        log.append(f"bitrate_shrink: skipping, {choice.reason}\n")
-        return data
-
+    plan = plan_audio(info.audio, cfg)
+    audio_note = "; audio " + ", ".join(f"#{i + 1} {a.label()} ({a.reason})" for i, a in enumerate(plan)) \
+        if plan else ""
     data["file_out"] = os.path.splitext(data["file_out"])[0] + output_extension(original_path)
-    tag = json.dumps({"plugin": f"bitrate_shrink {plugin_version()}", "kbps": choice.kbps,
-                      "max_kbps": cfg.ceiling_for(decision.target_kbps), "encoder": cfg.encoder, "source_kbps": int(info.video_bps / 1000),
-                      "group": release_group(original_path, info, cfg), "why": choice.reason},
-                     separators=(",", ":"))
-    data["exec_command"] = build_command(file_in, data["file_out"], cfg, choice.kbps, tag)
-    log.append(f"bitrate_shrink: {decision.reason}; {choice.reason}; "
-               f"encoding with {cfg.encoder} at {choice.kbps} kbps\n")
+    fields: JsonDict = {"plugin": f"bitrate_shrink {plugin_version()}"}
+
+    if decision.encode_video:
+        work_dir = os.path.dirname(os.path.abspath(data["file_out"]))
+        choice = choose_bitrate(original_path, info, cfg, decision.target_kbps, work_dir, log, source_file=file_in)
+        if not choice.kbps:
+            log.append(f"bitrate_shrink: skipping, {choice.reason}\n")
+            return data
+        kbps, why = choice.kbps, choice.reason
+        fields.update({"kbps": kbps, "max_kbps": cfg.ceiling_for(decision.target_kbps), "encoder": cfg.encoder})
+        doing = f"encoding with {cfg.encoder} at {kbps} kbps"
+    else:
+        kbps, why = 0, "video copied"
+        fields.update({"kbps": 0, "video": "copy"})
+        doing = "copying the video, re-encoding the audio"
+    fields.update({"source_kbps": int(info.video_bps / 1000), "group": release_group(original_path, info, cfg),
+                   "why": why})
+    if any(not a.copy for a in plan):
+        fields["audio"] = [a.label() for a in plan]
+    tag = json.dumps(fields, separators=(",", ":"))
+    data["exec_command"] = build_command(file_in, data["file_out"], cfg, kbps, tag, plan)
+    logger.info("Job for '%s': %s; %s; %s%s", original_path, decision.reason, why, doing, audio_note)
+    log.append(f"bitrate_shrink: {decision.reason}; {why}; {doing}{audio_note}\n")
     return data
 
 
@@ -1322,7 +1504,9 @@ def on_postprocessor_file_movement(data: RunnerData, **kwargs: Any) -> RunnerDat
     new_info = analyse(new_raw)
     if cfg.rename_codec_tag:
         resolution = resolution_label(new_info.width, new_info.height) if new_info else None
-        renamed = simple_name(destination, cfg.encoder, resolution)
+        copied = (output_tag(new_raw) or {}).get("video") == "copy"
+        codec = copied_codec_tag(new_info.codec if new_info else "") if copied else codec_tag(cfg.encoder)
+        renamed = simple_name(destination, cfg.encoder, resolution, codec) if codec else None
     if renamed and not os.path.exists(renamed):
         # Copy the new file to its new name ourselves, skip Unmanic's own copy to the
         # old name, and let Unmanic remove the original (only this link of it).
@@ -1364,13 +1548,22 @@ def codec_tag(encoder: Encoder) -> str:
     return "x265" if encoder == "libx265" else "h265"
 
 
-def renamed_path(path: str, encoder: Encoder) -> Optional[str]:
+# Tags for a video stream that was copied, not re-encoded (an audio-only job).
+COPIED_CODEC_TAGS: Dict[str, str] = {"hevc": "h265", "h264": "h264", "av1": "av1"}
+
+
+def copied_codec_tag(codec: str) -> Optional[str]:
+    """The name tag for a copied video codec, or None (then the file is not renamed)."""
+    return COPIED_CODEC_TAGS.get(codec.lower())
+
+
+def renamed_path(path: str, encoder: Encoder, codec: Optional[str] = None) -> Optional[str]:
     """The path with every video codec tag in the file name replaced by the new
     codec's, or None if the name has no codec tag (nothing is invented) or is
     already right."""
     folder, name = os.path.split(path)
     stem, ext = os.path.splitext(name)
-    new_stem = CODEC_TAG.sub(codec_tag(encoder), stem)
+    new_stem = CODEC_TAG.sub(codec or codec_tag(encoder), stem)
     if new_stem == stem:
         return None
     return os.path.join(folder, new_stem + ext)
@@ -1396,19 +1589,21 @@ def resolution_label(width: int, height: int) -> str:
     return "480p"
 
 
-def simple_name(path: str, encoder: Encoder, resolution: Optional[str]) -> Optional[str]:
+def simple_name(path: str, encoder: Encoder, resolution: Optional[str],
+                codec: Optional[str] = None) -> Optional[str]:
     """The file's new name: show and episode (and a Sonarr-style ' - Title'), then
     resolution and codec; release, source, audio and group tags are dropped.
     'Show.S01E02.1080p.WEB.H264-GRP.mkv' -> 'Show.S01E02.1080p.h265.mkv'.
 
     `resolution` is the new file's; when unknown it is taken from the old name, or
-    left out. A name without an episode only gets its codec tag swapped
-    (`renamed_path`). None when the name is already right."""
+    left out. `codec` overrides the encoder's tag (a copied video keeps its own).
+    A name without an episode only gets its codec tag swapped (`renamed_path`).
+    None when the name is already right."""
     folder, name = os.path.split(path)
     stem, ext = os.path.splitext(name)
     match = EPISODE.search(stem)
     if not match:
-        return renamed_path(path, encoder)
+        return renamed_path(path, encoder, codec)
     keep = stem[:match.end()]
     rest = stem[match.end():]
     if rest.startswith(" - ") and "[" in rest:  # Sonarr: 'Show - S01E02 - Title [WEBDL-1080p][x264]'
@@ -1418,7 +1613,7 @@ def simple_name(path: str, encoder: Encoder, resolution: Optional[str]) -> Optio
     if resolution is None:
         found = RESOLUTION.search(stem[match.end():])
         resolution = f"{found.group(1)}p" if found else None
-    parts = [keep.rstrip(" ._-")] + ([resolution] if resolution else []) + [codec_tag(encoder)]
+    parts = [keep.rstrip(" ._-")] + ([resolution] if resolution else []) + [codec or codec_tag(encoder)]
     new_name = sep.join(parts) + ext
     return None if new_name == name else os.path.join(folder, new_name)
 
@@ -1480,7 +1675,7 @@ def dry_run(root: str, csv_path: Optional[str] = None) -> List[Candidate]:
             decision = decide(info, cfg)
             if info is None or not decision.process:
                 continue
-            est = estimated_new_size(info, decision.target_kbps)
+            est = estimated_new_size(info, decision.target_kbps if decision.encode_video else 0, cfg)
             if est > info.size * (1 - cfg.min_saving_percent / 100):
                 continue
             c = Candidate(path, info, decision.target_kbps, est, link_count(path))

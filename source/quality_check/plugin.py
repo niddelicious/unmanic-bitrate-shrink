@@ -659,6 +659,20 @@ def _tag_kbps(raw: Optional[JsonDict], field: str) -> int:
     return 0
 
 
+def video_copied(raw: Optional[JsonDict]) -> bool:
+    """True when Bitrate Shrink only re-encoded the audio and copied the video
+    (its tag says "video": "copy"): there is no new video to measure."""
+    tags = ((raw or {}).get("format") or {}).get("tags") or {}
+    for key, value in tags.items() if isinstance(tags, dict) else []:
+        if str(key).upper() == "BITRATE_SHRINK":
+            try:
+                parsed = json.loads(str(value))
+            except ValueError:
+                return False
+            return isinstance(parsed, dict) and parsed.get("video") == "copy"
+    return False
+
+
 def encoded_at_kbps(raw: Optional[JsonDict]) -> int:
     """The bitrate the encoding plugin asked for, from its BITRATE_SHRINK tag, or 0.
     NVENC's VBR lands above it (2500 kbps asked came out at ~2620), so the retry is
@@ -910,6 +924,9 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
     cfg = load_config(data.get("library_id"))
     source = analyse(probe(original))
     encoded_raw = probe(file_in)
+    if state is None and video_copied(encoded_raw):
+        _log(log, "the video was copied (only the audio was re-encoded), nothing to check")
+        return data
     encoded = analyse(encoded_raw, trust_tags=False)
     if source is None or encoded is None:
         _log(log, "could not probe the original or the new file, skipping the check")
