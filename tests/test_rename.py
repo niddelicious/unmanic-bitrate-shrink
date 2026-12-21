@@ -8,6 +8,8 @@ import unittest
 from typing import Any, Dict, List
 from unittest import mock
 
+# Keep skipped.db (and any other profile file) out of the source tree.
+os.environ.setdefault("BITRATE_SHRINK_PROFILE", tempfile.mkdtemp(prefix="bitrate-shrink-test-"))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "source", "bitrate_shrink"))
 
 import plugin as bs  # noqa: E402

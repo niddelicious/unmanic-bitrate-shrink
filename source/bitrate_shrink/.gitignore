@@ -9,3 +9,7 @@ bitrate_memory.json.*.tmp
 ffmpeg-vmaf/
 bitrate_presets.json
 bitrate_presets.json.*.tmp
+skipped.db
+skipped.db-journal
+converted.json
+space_saved.json

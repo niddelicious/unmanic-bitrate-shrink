@@ -47,6 +47,9 @@ Also runs standalone as a dry-run report (nothing is changed):
 Total Space Saved (also the "Bitrate Shrink" Data Panel in Unmanic):
   python3 plugin.py --space-saved --profile /config/.unmanic/userdata/bitrate_shrink
   python3 plugin.py --backfill-sizes /config/.unmanic/logs/unmanic.log* --profile /config/.unmanic/userdata/bitrate_shrink
+
+Skipped files and why (also in the Data Panel):
+  python3 plugin.py --skipped --profile /config/.unmanic/userdata/bitrate_shrink
 """
 from __future__ import annotations
 
@@ -58,6 +61,7 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -90,6 +94,25 @@ CONVERTED_FILE = "converted.json"
 OUTPUT_TAG = "BITRATE_SHRINK"
 # Running total of space saved, rewritten from converted.json after every conversion.
 SPACE_SAVED_FILE = "space_saved.json"
+# Files this flow leaves alone right now, and why (SQLite: the file test runs for every
+# library file on every scan, often in parallel).
+SKIPPED_FILE = "skipped.db"
+
+# Why a file was left alone. The code is stored; the label is what the panel shows.
+SKIP_REASONS: Dict[str, str] = {
+    "hardlinked": "Still hardlinked (seeding)",
+    "rejected": "Tried before, not 20% smaller",
+    "converted": "Already converted by this flow",
+    "not_video": "Not a video, or could not be probed",
+    "too_short": "Too short (samples, extras)",
+    "bitrate_unknown": "Video bitrate unknown",
+    "4k": "4K (skipped)",
+    "within_target": "Already within target",
+    "no_audio_to_reencode": "Over the ceiling, no audio worth re-encoding",
+    "audio_saving_too_small": "Over the ceiling, audio re-encode saves too little",
+    "no_vmaf_pass": "No bitrate passed VMAF",
+    "not_smaller": "New file not 20% smaller (kept the original)",
+}
 
 DEFAULTS: Dict[str, Any] = {
     "target_kbps_720": 1200,
@@ -342,6 +365,7 @@ class Decision:
     reason: str
     target_kbps: int = 0
     encode_video: bool = True  # False: only the audio is re-encoded, the video is copied
+    code: str = ""             # why it is skipped: a key of SKIP_REASONS ("" when processed)
 
 
 # --------------------------------------------------------------------------
@@ -583,8 +607,10 @@ def space_saved_text(records: Mapping[str, Mapping[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def space_saved_html(records: Mapping[str, Mapping[str, Any]], recent: int = 25) -> str:
-    """The Data Panel page: the total, per show, and the latest conversions."""
+def space_saved_html(records: Mapping[str, Mapping[str, Any]], recent: int = 25,
+                     before: str = "", after: str = "") -> str:
+    """The Data Panel page: the total, per show, and the latest conversions, with
+    optional HTML `before` and `after` them."""
     esc = html.escape
     total = space_saved(records)
     shows = "".join(
@@ -609,21 +635,219 @@ def space_saved_html(records: Mapping[str, Mapping[str, Any]], recent: int = 25)
         "h1{font-size:1.1rem;font-weight:500;margin:0;color:#aaa}.big{font-size:2.6rem;font-weight:700;margin:.2rem 0}"
         "table{border-collapse:collapse;margin:.5rem 0 1.5rem;font-size:.9rem}"
         "td,th{padding:.25rem .7rem;border-bottom:1px solid #333;text-align:left}.n{text-align:right}"
-        "h2{font-size:1rem;margin-top:1.5rem}.dim{color:#888}</style></head><body>"
-        f"<h1>Bitrate Shrink: Total Space Saved</h1><div class=big>{esc(human_size(total.saved_bytes))}</div>"
+        "h2{font-size:1rem;margin-top:1.5rem}.dim{color:#888}"
+        ".bar{background:#333;height:.6rem;border-radius:.3rem;max-width:30rem;margin:.4rem 0}"
+        ".bar div{background:#4caf50;height:100%;width:0;border-radius:.3rem}"
+        "details{margin:.3rem 0}summary{cursor:pointer}h1+h1,div+h1,p+h1{margin-top:1.5rem}</style></head><body>"
+        f"{before}<h1>Bitrate Shrink: Total Space Saved</h1><div class=big>{esc(human_size(total.saved_bytes))}</div>"
         f"<div class=dim>{total.files} files, {esc(human_size(total.original_bytes))} &rarr; "
         f"{esc(human_size(total.new_bytes))} ({total.percent:.0f}% smaller)</div>{unknown}"
         "<h2>By show</h2><table><tr><th>Show</th><th class=n>Files</th><th class=n>Before</th><th class=n>After</th>"
         f"<th class=n>Saved</th><th class=n></th></tr>{shows}</table>"
         f"<h2>Latest {len(rows)} conversions</h2><table><tr><th>Date</th><th>File</th><th class=n>Before</th>"
         f"<th class=n>After</th><th class=n>Saved</th><th class=n>kbps</th></tr>{''.join(rows)}</table>"
-        "</body></html>")
+        f"{after}</body></html>")
+
+
+# --------------------------------------------------------------------------
+# Skipped files and why (issue #21)
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Skipped:
+    path: str
+    code: str
+    message: str
+    size: int
+    date: str
+
+
+class SkipLog:
+    """{path: why it is skipped} in a small SQLite file. A file that is later queued or
+    converted is removed, so the list shows what is skipped now. Never fails the caller:
+    a locked or broken database only loses that one update."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def _connect(self) -> sqlite3.Connection:
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        db = sqlite3.connect(self.path, timeout=10)
+        db.execute("CREATE TABLE IF NOT EXISTS skipped (path TEXT PRIMARY KEY, code TEXT NOT NULL, "
+                   "message TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, date TEXT NOT NULL)")
+        return db
+
+    def record(self, path: str, code: str, message: str, size: int = 0) -> None:
+        if code not in SKIP_REASONS:
+            logger.warning("Unknown skip reason %r for '%s'", code, path)
+            return
+        try:
+            with closing_db(self._connect()) as db:
+                same = db.execute("SELECT 1 FROM skipped WHERE path = ? AND code = ? AND message = ? AND size = ?",
+                                  (path, code, message, size)).fetchone()
+                if same:  # every library scan re-tests every file: don't rewrite what is known
+                    return
+                db.execute("INSERT INTO skipped (path, code, message, size, date) VALUES (?, ?, ?, ?, ?) "
+                           "ON CONFLICT(path) DO UPDATE SET code = excluded.code, message = excluded.message, "
+                           "size = excluded.size, date = excluded.date",
+                           (path, code, message, size, time.strftime("%Y-%m-%d %H:%M:%S")))
+        except (sqlite3.Error, OSError) as e:
+            logger.warning("Could not record skip of '%s': %s", path, e)
+
+    def forget(self, path: str) -> None:
+        try:
+            with closing_db(self._connect()) as db:
+                db.execute("DELETE FROM skipped WHERE path = ?", (path,))
+        except (sqlite3.Error, OSError) as e:
+            logger.warning("Could not forget skip of '%s': %s", path, e)
+
+    def counts(self) -> List[Tuple[str, int]]:
+        """(code, files) per reason, most files first."""
+        if not os.path.exists(self.path):
+            return []
+        try:
+            with closing_db(self._connect()) as db:
+                rows = db.execute("SELECT code, COUNT(*) FROM skipped GROUP BY code ORDER BY COUNT(*) DESC, code")
+                return [(str(code), int(n)) for code, n in rows]
+        except (sqlite3.Error, OSError) as e:
+            logger.warning("Could not read %s: %s", self.path, e)
+            return []
+
+    def items(self, code: str, limit: int = 50) -> List[Skipped]:
+        """The latest `limit` files skipped for this reason."""
+        if not os.path.exists(self.path):
+            return []
+        try:
+            with closing_db(self._connect()) as db:
+                rows = db.execute("SELECT path, code, message, size, date FROM skipped WHERE code = ? "
+                                  "ORDER BY date DESC, path LIMIT ?", (code, limit))
+                return [Skipped(str(p), str(c), str(m), int(sz), str(d)) for p, c, m, sz, d in rows]
+        except (sqlite3.Error, OSError) as e:
+            logger.warning("Could not read %s: %s", self.path, e)
+            return []
+
+
+class closing_db:
+    """`with` for a connection that commits on success and always closes
+    (sqlite3's own context manager commits but leaves it open)."""
+
+    def __init__(self, db: sqlite3.Connection) -> None:
+        self.db = db
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self.db
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            if exc_type is None:
+                self.db.commit()
+        finally:
+            self.db.close()
+
+
+def skip_log() -> SkipLog:
+    return SkipLog(os.path.join(profile_dir(), SKIPPED_FILE))
+
+
+def short_path(path: str) -> str:
+    """'<show>/<file>' (or '<folder>/<file>') for lists."""
+    return f"{series_name(path)}/{os.path.basename(path)}"
+
+
+def skipped_text(log: SkipLog, limit: int = 50) -> str:
+    counts = log.counts()
+    if not counts:
+        return "Skipped: nothing recorded yet."
+    lines = [f"Skipped: {sum(n for _, n in counts)} files"]
+    for code, n in counts:
+        lines.append(f"  {n:6d}  {SKIP_REASONS.get(code, code)}")
+        for item in log.items(code, limit):
+            lines.append(f"            {short_path(item.path)}  ({item.message})")
+    return "\n".join(lines)
+
+
+def skipped_html(log: SkipLog, limit: int = 50) -> str:
+    esc = html.escape
+    counts = log.counts()
+    if not counts:
+        return "<h2>Skipped</h2><p class=dim>Nothing recorded yet. Files show up here as library scans test them.</p>"
+    summary = "".join(f"<tr><td>{esc(SKIP_REASONS.get(code, code))}</td><td class=n>{n}</td></tr>"
+                      for code, n in counts)
+    sections = []
+    for code, n in counts:
+        rows = "".join(
+            f"<tr><td>{esc(short_path(i.path))}</td><td>{esc(i.message)}</td>"
+            f"<td class=n>{esc(human_size(i.size)) if i.size else ''}</td><td>{esc(i.date)}</td></tr>"
+            for i in log.items(code, limit))
+        more = f" (latest {limit})" if n > limit else ""
+        sections.append(f"<details><summary>{esc(SKIP_REASONS.get(code, code))}: {n} files{more}</summary>"
+                        f"<table><tr><th>File</th><th>Why</th><th class=n>Size</th><th>When</th></tr>{rows}</table>"
+                        "</details>")
+    return (f"<h2>Skipped: {sum(n for _, n in counts)} files</h2><table><tr><th>Reason</th>"
+            f"<th class=n>Files</th></tr>{summary}</table>{''.join(sections)}")
+
+
+# --------------------------------------------------------------------------
+# Progress: Unmanic's own queue and history (issue #20)
+# --------------------------------------------------------------------------
+PROGRESS_SCRIPT = """
+<script>
+(function () {
+  function count(url) {
+    return fetch(url, {method: "POST", headers: {"Content-Type": "application/json"},
+                       body: JSON.stringify({start: 0, length: 1})})
+      .then(function (r) { if (!r.ok) { throw new Error(r.status); } return r.json(); });
+  }
+  function set(id, text) { document.getElementById(id).textContent = text; }
+  function refresh() {
+    Promise.all([count("/unmanic/api/v2/pending/tasks"), count("/unmanic/api/v2/history/tasks")])
+      .then(function (res) {
+        var queued = res[0].recordsTotal || 0, done = res[1].recordsTotal || 0;
+        var ok = res[1].successCount || 0, failed = res[1].failedCount || 0;
+        var pct = done + queued ? Math.round(100 * done / (done + queued)) : 100;
+        set("bs-queued", queued); set("bs-done", done); set("bs-ok", ok); set("bs-failed", failed);
+        set("bs-pct", pct + "%");
+        document.getElementById("bs-bar").style.width = pct + "%";
+        document.getElementById("bs-counts").hidden = false;
+        document.getElementById("bs-unavailable").hidden = true;
+      })
+      .catch(function () {
+        document.getElementById("bs-counts").hidden = true;
+        document.getElementById("bs-unavailable").hidden = false;
+      });
+  }
+  refresh();
+  setInterval(refresh, 30000);
+})();
+</script>
+"""
+
+
+def progress_html(converted_files: int) -> str:
+    """Queued and completed tasks, read by the page from Unmanic's v2 API (same origin),
+    so the plugin needs no HTTP client or credentials. Fails to a short note."""
+    return (
+        "<h1>Progress</h1>"
+        "<div id=bs-counts hidden><div class=big id=bs-pct>…</div>"
+        "<div class=bar><div id=bs-bar></div></div>"
+        "<div class=dim>Queued <b id=bs-queued>…</b> · completed <b id=bs-done>…</b> "
+        "(<span id=bs-ok>…</span> succeeded, <span id=bs-failed>…</span> failed) · "
+        f"converted by Bitrate Shrink <b>{converted_files}</b> files</div>"
+        "<p class=dim>Completed counts the task history Unmanic still keeps.</p></div>"
+        "<p id=bs-unavailable class=dim>Task counts unavailable "
+        f"(Unmanic's API did not answer). Converted by Bitrate Shrink: {converted_files} files.</p>"
+        + PROGRESS_SCRIPT)
+
+
+def panel_html(records: Mapping[str, Mapping[str, Any]], log: SkipLog) -> str:
+    """The whole Data Panel: progress, Total Space Saved, then the skipped files."""
+    return space_saved_html(records, before=progress_html(space_saved(records).files),
+                            after=skipped_html(log))
 
 
 def render_frontend_panel(data: RunnerData, **kwargs: Any) -> RunnerData:
-    """Unmanic Data Panel (Data Panels menu): the Total Space Saved report."""
+    """Unmanic Data Panel (Data Panels menu): progress, Total Space Saved and skipped files."""
     data["content_type"] = "text/html"
-    data["content"] = space_saved_html(load_converted())
+    data["content"] = panel_html(load_converted(), skip_log())
     return data
 
 
@@ -846,13 +1070,13 @@ def hardlink_reason(path: str, cfg: Config) -> Optional[str]:
 
 def decide(info: Optional[VideoInfo], cfg: Config) -> Decision:
     if info is None:
-        return Decision(False, "not a video file or could not be probed")
+        return Decision(False, "not a video file or could not be probed", code="not_video")
     if info.duration < cfg.min_duration_seconds:
-        return Decision(False, f"shorter than {cfg.min_duration_seconds:g}s")
+        return Decision(False, f"shorter than {cfg.min_duration_seconds:g}s", code="too_short")
     if info.video_bps <= 0:
-        return Decision(False, "video bitrate unknown")
+        return Decision(False, "video bitrate unknown", code="bitrate_unknown")
     if info.tier == "4k" and cfg.skip_4k:
-        return Decision(False, f"{info.width}x{info.height} is 4K, and 4K is skipped")
+        return Decision(False, f"{info.width}x{info.height} is 4K, and 4K is skipped", code="4k")
     target = cfg.target_for(info.tier)
     threshold = target * 1000 * (1 + cfg.leeway_percent / 100)
     summary = f"video {info.video_bps / 1000:.0f} kbps"
@@ -864,15 +1088,17 @@ def decide(info: Optional[VideoInfo], cfg: Config) -> Decision:
     ceiling = file_ceiling_kbps(info, cfg, target)
     total = info.total_bps / 1000
     if not cfg.audio_reencode or total <= ceiling:
-        return Decision(False, f"{within}, whole file {total:.0f} kbps is within {ceiling} kbps", target)
+        return Decision(False, f"{within}, whole file {total:.0f} kbps is within {ceiling} kbps", target,
+                        code="within_target")
     plan = plan_audio(info.audio, cfg)
     if all(a.copy for a in plan):
         return Decision(False, f"{within}, whole file {total:.0f} kbps is above {ceiling} kbps "
-                               "but no audio track is worth re-encoding", target)
+                               "but no audio track is worth re-encoding", target, code="no_audio_to_reencode")
     saving = 100 * (1 - estimated_new_bps(info, 0, plan) / info.total_bps)
     if saving < cfg.min_saving_percent:
         return Decision(False, f"{within}, whole file {total:.0f} kbps is above {ceiling} kbps "
-                               f"but re-encoding the audio saves only ~{saving:.0f}%", target)
+                               f"but re-encoding the audio saves only ~{saving:.0f}%", target,
+                        code="audio_saving_too_small")
     return Decision(True, f"{within}, but the whole file {total:.0f} kbps is above {ceiling} kbps: "
                           f"re-encoding the audio saves ~{saving:.0f}%", target, encode_video=False)
 
@@ -1388,15 +1614,18 @@ def on_library_management_file_test(data: RunnerData, **kwargs: Any) -> RunnerDa
         size_now = os.path.getsize(path)
     except OSError:
         return data
+    skips = skip_log()
     linked = hardlink_reason(path, cfg)
     if linked:
         data["add_file_to_pending_tasks"] = False
         issues.append({"id": "bitrate_shrink", "message": f"{linked}: '{path}'"})
+        skips.record(path, "hardlinked", linked, size_now)
         return data
     if _load_rejected().get(path) == size_now:
         data["add_file_to_pending_tasks"] = False
-        issues.append({"id": "bitrate_shrink",
-                       "message": f"Already tried; the HEVC version did not save enough space: '{path}'"})
+        why = "Already tried; the HEVC version did not save enough space"
+        issues.append({"id": "bitrate_shrink", "message": f"{why}: '{path}'"})
+        skips.record(path, "rejected", why, size_now)
         return data
 
     shared: JsonDict = data.setdefault("shared_info", {})
@@ -1408,14 +1637,17 @@ def on_library_management_file_test(data: RunnerData, **kwargs: Any) -> RunnerDa
     if done:
         data["add_file_to_pending_tasks"] = False
         issues.append({"id": "bitrate_shrink", "message": f"{done}: '{path}'"})
+        skips.record(path, "converted", done, size_now)
         return data
 
     decision = decide(analyse(raw), cfg)
     data["add_file_to_pending_tasks"] = decision.process
     if decision.process:
         logger.info("Queued '%s': %s", path, decision.reason)
+        skips.forget(path)
     else:
         issues.append({"id": "bitrate_shrink", "message": f"{decision.reason}: '{path}'"})
+        skips.record(path, decision.code or "not_video", decision.reason, size_now)
     return data
 
 
@@ -1430,6 +1662,7 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
     linked = hardlink_reason(original_path, cfg)
     if linked:  # it may have been linked again since the file test
         log.append(f"bitrate_shrink: skipping, {linked}")
+        skip_log().record(original_path, "hardlinked", linked, _file_size(original_path) or 0)
         return data
 
     raw = probe(file_in)
@@ -1440,6 +1673,8 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
     decision = decide(info, cfg)
     if info is None or not decision.process:
         log.append(f"bitrate_shrink: skipping, {decision.reason}")
+        skip_log().record(original_path, decision.code or "not_video", decision.reason,
+                          _file_size(original_path) or 0)
         return data
 
     plan = plan_audio(info.audio, cfg)
@@ -1453,6 +1688,7 @@ def on_worker_process(data: RunnerData, **kwargs: Any) -> RunnerData:
         choice = choose_bitrate(original_path, info, cfg, decision.target_kbps, work_dir, log, source_file=file_in)
         if not choice.kbps:
             log.append(f"bitrate_shrink: skipping, {choice.reason}\n")
+            skip_log().record(original_path, "no_vmaf_pass", choice.reason, _file_size(original_path) or 0)
             return data
         kbps, why = choice.kbps, choice.reason
         fields.update({"kbps": kbps, "max_kbps": cfg.ceiling_for(decision.target_kbps), "encoder": cfg.encoder})
@@ -1495,6 +1731,8 @@ def on_postprocessor_file_movement(data: RunnerData, **kwargs: Any) -> RunnerDat
         data["copy_file"] = False
         data["remove_source_file"] = False
         _remember_rejected(source, old_size)
+        skip_log().record(source, "not_smaller", f"new file is {100 * new_size / old_size:.0f}% of the original",
+                          old_size)
         return data
 
     logger.info("Replacing '%s': %.0f MB -> %.0f MB", source, old_size / 1e6, new_size / 1e6)
@@ -1525,6 +1763,9 @@ def on_postprocessor_file_movement(data: RunnerData, **kwargs: Any) -> RunnerDat
     record.update(output_tag(new_raw) or {})
     record.update({"size": new_size, "source": source, "source_size": old_size,
                    "date": time.strftime("%Y-%m-%d %H:%M:%S")})
+    skips = skip_log()
+    skips.forget(source)
+    skips.forget(output)
     try:
         remember_converted(output, record)
         logger.info("Saved %s; %s", human_size(old_size - new_size),
@@ -1731,6 +1972,8 @@ if __name__ == "__main__":
     sys.argv = _take_profile(sys.argv)
     if len(sys.argv) > 1 and sys.argv[1] == "--space-saved":
         print(space_saved_text(load_converted()))
+    elif len(sys.argv) > 1 and sys.argv[1] == "--skipped":
+        print(skipped_text(skip_log()))
     elif len(sys.argv) > 1 and sys.argv[1] == "--backfill-sizes":
         run_backfill(sys.argv[2:])
     else:

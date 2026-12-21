@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Optional
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# Keep skipped.db (and any other profile file) out of the source tree.
+os.environ.setdefault("BITRATE_SHRINK_PROFILE", tempfile.mkdtemp(prefix="bitrate-shrink-test-"))
 sys.path.insert(0, os.path.join(HERE, "..", "source", "bitrate_shrink"))
 sys.path.insert(0, os.path.join(HERE, "..", "source"))
 

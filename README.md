@@ -173,6 +173,22 @@ docker exec unmanic python3 /config/.unmanic/plugins/bitrate_shrink/plugin.py --
 docker exec unmanic sh -c 'python3 /config/.unmanic/plugins/bitrate_shrink/plugin.py --backfill-sizes /config/.unmanic/logs/unmanic.log* --profile /config/.unmanic/userdata/bitrate_shrink'
 ```
 
+#### Progress and skipped files
+
+The same Data Panel starts with **Progress**: Unmanic's queued and completed tasks (succeeded / failed) and a
+progress bar, read by the page from Unmanic's own API (`/unmanic/api/v2/pending/tasks` and `/history/tasks`) and
+refreshed every 30 s. If the API does not answer, it says "Task counts unavailable" and shows the rest.
+
+At the bottom, **Skipped** lists every file Bitrate Shrink leaves alone right now: a count per reason and, per reason,
+the latest 50 files with the finding. Reasons: still hardlinked, tried before and not 20% smaller, already converted,
+not a video, too short, video bitrate unknown, 4K, already within target, over the ceiling with no audio worth
+re-encoding, audio re-encode saves too little, no bitrate passed VMAF, and new file not 20% smaller. They are kept in
+`skipped.db` (SQLite) in the profile folder; a file that is later queued or converted is removed from it.
+
+```sh
+docker exec -u ubuntu unmanic python3 /config/.unmanic/plugins/bitrate_shrink/plugin.py --skipped --profile /config/.unmanic/userdata/bitrate_shrink
+```
+
 #### Development
 
 Requires Python 3.8+. Fully type-annotated, and passes `mypy --strict`:
