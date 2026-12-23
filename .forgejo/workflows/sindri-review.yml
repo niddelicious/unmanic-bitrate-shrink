@@ -1,0 +1,22 @@
+# Sindri's advisory AI review of every pull request, beside CI (it doesn't wait for it). Copy into the repository's
+# workflow folder. Needs the org secrets SINDRI_TOKEN (issue + repository write) and ANTHROPIC_API_TOKEN; without the
+# key the job only logs a notice, and without repository write the review is posted as a comment.
+name: Sindri review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: sindri-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: https://git.nidde.nu/TypeScript/Sindri@production
+        with:
+          mode: review
+          token: ${{ secrets.SINDRI_TOKEN }}
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_TOKEN }}

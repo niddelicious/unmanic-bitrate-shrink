@@ -44,3 +44,15 @@ jobs:
           context: .
           file: ./ci/Dockerfile
           push: false
+
+  # Sindri's CI summary on the pull request (https://git.nidde.nu/TypeScript/Sindri), after the jobs above.
+  sindri:
+    needs: [test]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: https://git.nidde.nu/TypeScript/Sindri@production
+        with:
+          mode: summary
+          token: ${{ secrets.SINDRI_TOKEN }}
+          needs: ${{ toJSON(needs) }}
