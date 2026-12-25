@@ -32,6 +32,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Otherwise the job's own token stays in the git config and the push below shows as Ghost
+          persist-credentials: false
 
       - name: Validate plugins
         run: python3 scripts/build_repo.py --check
@@ -51,7 +54,9 @@ jobs:
 
       - name: Commit and push to the repo branch
         env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The brok account (org variable and secret), so the push does not show as Ghost
+          BROK_USER: ${{ vars.BROK_USER }}
+          TOKEN: ${{ secrets.BROK_TOKEN }}
           SERVER: ${{ github.server_url }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
@@ -62,9 +67,9 @@ jobs:
             echo "Nothing changed in the published repository."
             exit 0
           fi
-          git -c user.name="forgejo-actions" -c user.email="actions@git.nidde.nu" \
+          git -c user.name="Brok" -c user.email="brok@noreply.git.nidde.nu" \
             commit -q -m "Publish repository for ${SHA}"
           scheme="${SERVER%%://*}"   # http or https, whatever the runner uses
           host="${SERVER#*://}"
           # A plain push: it is rejected, never overwrites, if the branch moved meanwhile.
-          git push "${scheme}://x-access-token:${TOKEN}@${host}/${REPO}.git" HEAD:refs/heads/repo
+          git push "${scheme}://${BROK_USER}:${TOKEN}@${host}/${REPO}.git" HEAD:refs/heads/repo

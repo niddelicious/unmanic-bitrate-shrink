@@ -63,7 +63,7 @@ The Unmanic project was merged into PAM; this section is what the earlier worker
 
 ### Secrets and settings (names only)
 
-- CI: `secrets.GITHUB_TOKEN` (the job token) in `publish.yml` to push the `repo` branch. Nothing else.
+- CI: `vars.BROK_USER` / `secrets.BROK_TOKEN` (the brok bot, org level) in `publish.yml` to push the `repo` branch. Nothing else.
 - Plugin settings, entered in the Unmanic UI, never in the repo: Show2Podcast's Sonarr URL and API key
   (`SONARR_API_KEY` env var for the dry run).
 - The Python org has no `SINDRI_TOKEN` or `ANTHROPIC_API_KEY` yet (Sindri rollout, see the issues).
